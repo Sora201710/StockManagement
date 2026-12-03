@@ -5,26 +5,21 @@ Screens import functions from this module and never run SQL themselves.
 Stock data (S6, S8 and every price lookup) comes from the real `stocks` table:
     stocks(symbol, timestamp, open, high, low, close, volume), PRIMARY KEY (symbol, timestamp)
 
-Login / register use the real `users` table; passwords are stored as salted scrypt hashes.
-Portfolios, transactions and statistics are still SIMULATED in memory (marked below).
-To move one of them to the real database, replace the function body with SQL run through
-get_connection(), keeping the same arguments and returned dict shapes.
+Login / register use the `users` table; passwords are stored as salted scrypt hashes.
+Portfolios, holdings, transactions and cached statistics use the tables in skills/SCHEMA.md.
 """
 
 import functools
 import hashlib
 import hmac
-import math
+import json
 import os
-import random
-import statistics
 import threading
-import time
-from datetime import date, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 DB_CONFIG = {
     "host": "localhost",
@@ -72,110 +67,6 @@ def _db(func):
             raise DBError(f"Database error: {e}") from e
 
     return wrapper
-
-
-# ---------------------------------------------------------------------------
-# SIMULATED data for portfolios, transactions and statistics
-# (remove once their real queries are in place). It lives in memory, keyed by
-# username, so it starts empty each time the app runs.
-# ---------------------------------------------------------------------------
-
-# Only the simulated statistics use this fake price history; everything else reads `stocks`.
-_SIM_LAST_DAY = date(2018, 2, 7)
-_SIM_FIRST_DAY = date(2013, 2, 8)
-_SIM_MARKET = ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "JNJ", "XOM"]
-
-_portfolios = {}     # portfolio_id -> {"portfolio_id", "owner", "name", "cash"}
-_holdings = {}       # portfolio_id -> {symbol: shares}
-
-_transactions = {}   # portfolio_id -> list of transaction dicts (oldest first)
-_stats_cache = {}    # (subject_type, subject_id, start, end) -> statistics dict
-_stock_list_counts = {}       # username -> number of stock lists
-_pending_friend_requests = {}  # username -> number of incoming requests
-
-_CENT = Decimal("0.01")
-
-
-def _money(x):
-    return Decimal(str(x)).quantize(_CENT, rounding=ROUND_HALF_UP)
-
-
-def _weekdays(start, end):
-    d = start
-    while d <= end:
-        if d.weekday() < 5:
-            yield d
-        d += timedelta(days=1)
-
-
-def _make_history(symbol):
-    """Deterministic fake random walk (used only by the simulated statistics)."""
-    rng = random.Random(symbol)
-    days = list(_weekdays(_SIM_FIRST_DAY, _SIM_LAST_DAY))
-    drift, vol = rng.uniform(-0.0002, 0.0008), rng.uniform(0.010, 0.022)
-    closes = [1.0]
-    for _ in days[1:]:
-        closes.append(closes[-1] * math.exp(rng.gauss(drift, vol)))
-    scale = 100 / closes[-1]
-    rows = []
-    for d, c in zip(days, closes):
-        close = c * scale
-        rows.append({"date": d, "close": close})
-    return rows
-
-
-_sim_history = {}
-
-
-def _sim_rows(symbol, start, end):
-    if symbol not in _sim_history:
-        _sim_history[symbol] = _make_history(symbol)
-    return [r for r in _sim_history[symbol] if start <= r["date"] <= end]
-
-
-def _record(portfolio_id, kind, amount, symbol=None, shares=None, when=None):
-    txns = _transactions.setdefault(portfolio_id, [])
-    txns.append({
-        "txn_id": sum(len(t) for t in _transactions.values()) + 1,
-        "timestamp": when or datetime.now().replace(microsecond=0),
-        "type": kind,
-        "symbol": symbol,
-        "shares": shares,
-        "amount": amount,  # signed cash effect on this portfolio
-        "cash_after": _portfolios[portfolio_id]["cash"],
-    })
-
-
-def _ensure_default_portfolio(username):
-    """Mirror the real "Main" portfolio that register_user() creates, in the simulated store."""
-    if not any(p["owner"] == username for p in _portfolios.values()):
-        create_portfolio(username, "Main")
-
-
-def _owned_portfolio(username, portfolio_id):
-    p = _portfolios.get(portfolio_id)
-    if p is None or p["owner"] != username:
-        raise ValueError("Portfolio not found")
-    return p
-
-
-def _portfolio_row(p):
-    holdings = get_holdings(p["portfolio_id"])
-    holdings_value = sum((h["market_value"] for h in holdings), Decimal("0"))
-    return {
-        "portfolio_id": p["portfolio_id"],
-        "name": p["name"],
-        "cash": p["cash"],
-        "holdings_value": holdings_value,
-        "total_value": p["cash"] + holdings_value,
-        "stock_count": len(holdings),
-        "prices_as_of": max((h["close_date"] for h in holdings), default=None),
-    }
-
-
-def _invalidate_stats(subject_type, subject_id):
-    for key in [k for k in _stats_cache if k[0] == subject_type and k[1] == subject_id]:
-        del _stats_cache[key]
 
 
 # ---------------------------------------------------------------------------
@@ -259,159 +150,7 @@ def register_user(username, password):
 
 
 # ---------------------------------------------------------------------------
-# Home
-# ---------------------------------------------------------------------------
-
-def get_home_summary(username):
-    portfolios = get_portfolios(username)
-    return {
-        "net_worth": sum((p["total_value"] for p in portfolios), Decimal("0")),
-        "portfolio_count": len(portfolios),
-        "stock_list_count": _stock_list_counts.get(username, 0),
-        "pending_requests": _pending_friend_requests.get(username, 0),
-    }
-
-
-# ---------------------------------------------------------------------------
-# Portfolios
-# ---------------------------------------------------------------------------
-
-def get_portfolios(username):
-    """All portfolios owned by the user, with cash, holdings value and total value."""
-    _ensure_default_portfolio(username)
-    return [_portfolio_row(p) for p in _portfolios.values() if p["owner"] == username]
-
-
-def get_portfolio(username, portfolio_id):
-    """One portfolio summary, or None if it does not exist or is not the user's."""
-    try:
-        return _portfolio_row(_owned_portfolio(username, portfolio_id))
-    except ValueError:
-        return None
-
-
-def get_holdings(portfolio_id):
-    """Holdings of a portfolio, valued at each stock's latest close."""
-    rows = []
-    for symbol, shares in sorted(_holdings.get(portfolio_id, {}).items()):
-        latest = get_latest_price(symbol)  # real query
-        close = _money(latest["close"])
-        rows.append({
-            "symbol": symbol,
-            "shares": shares,
-            "last_close": close,
-            "close_date": latest["date"],
-            "market_value": close * shares,
-        })
-    return rows
-
-
-def create_portfolio(username, name):
-    if any(p["owner"] == username and p["name"].lower() == name.lower() for p in _portfolios.values()):
-        raise ValueError(f'You already have a portfolio named "{name}"')
-    pid = max(_portfolios, default=0) + 1
-    _portfolios[pid] = {"portfolio_id": pid, "owner": username, "name": name, "cash": Decimal("0.00")}
-    _holdings[pid] = {}
-    return pid
-
-
-def rename_portfolio(username, portfolio_id, name):
-    p = _owned_portfolio(username, portfolio_id)
-    if any(
-        q["owner"] == username and q["portfolio_id"] != portfolio_id and q["name"].lower() == name.lower()
-        for q in _portfolios.values()
-    ):
-        raise ValueError(f'You already have a portfolio named "{name}"')
-    p["name"] = name
-
-
-def delete_portfolio(username, portfolio_id):
-    """Allowed only for an empty portfolio (no holdings, $0 cash), and never the user's last one."""
-    p = _owned_portfolio(username, portfolio_id)
-    if sum(1 for q in _portfolios.values() if q["owner"] == username) <= 1:
-        raise ValueError("You can't delete your only portfolio")
-    if _holdings.get(portfolio_id) or p["cash"] != 0:
-        raise ValueError("Sell all holdings and move all cash out before deleting")
-    del _portfolios[portfolio_id]
-    _holdings.pop(portfolio_id, None)
-    _transactions.pop(portfolio_id, None)
-
-
-def deposit(username, portfolio_id, amount):
-    """Deposit from an external bank account."""
-    _owned_portfolio(username, portfolio_id)["cash"] += amount
-    _record(portfolio_id, "DEPOSIT", amount)
-
-
-def withdraw(username, portfolio_id, amount):
-    """Withdraw to an external bank account."""
-    p = _owned_portfolio(username, portfolio_id)
-    if amount > p["cash"]:
-        raise ValueError(f"Insufficient cash: have ${p['cash']:,.2f}")
-    p["cash"] -= amount
-    _record(portfolio_id, "WITHDRAW", -amount)
-
-
-def transfer(username, from_portfolio_id, to_portfolio_id, amount):
-    """Move cash between two of the user's portfolios."""
-    if from_portfolio_id == to_portfolio_id:
-        raise ValueError("Source and destination must differ")
-    src = _owned_portfolio(username, from_portfolio_id)
-    dst = _owned_portfolio(username, to_portfolio_id)
-    if amount > src["cash"]:
-        raise ValueError(f"Insufficient cash in {src['name']}: have ${src['cash']:,.2f}")
-    src["cash"] -= amount
-    dst["cash"] += amount
-    _record(from_portfolio_id, "TRANSFER", -amount)
-    _record(to_portfolio_id, "TRANSFER", amount)
-
-
-# ---------------------------------------------------------------------------
-# Transactions (buy / sell)
-# ---------------------------------------------------------------------------
-
-def get_transactions(username, portfolio_id):
-    """All transactions of a portfolio, newest first. price = |amount| / shares for trades."""
-    _owned_portfolio(username, portfolio_id)
-    rows = []
-    for t in reversed(_transactions.get(portfolio_id, [])):
-        price = abs(t["amount"]) / t["shares"] if t["shares"] else None
-        rows.append({**t, "price": price.quantize(_CENT) if price is not None else None})
-    return rows
-
-
-def get_shares_held(portfolio_id, symbol):
-    return _holdings.get(portfolio_id, {}).get(symbol, 0)
-
-
-def buy_stock(username, portfolio_id, symbol, shares, price):
-    p = _owned_portfolio(username, portfolio_id)
-    cost = price * shares
-    if cost > p["cash"]:
-        raise ValueError(f"Insufficient cash: need ${cost:,.2f}, have ${p['cash']:,.2f}")
-    p["cash"] -= cost
-    holdings = _holdings.setdefault(portfolio_id, {})
-    holdings[symbol] = holdings.get(symbol, 0) + shares
-    _record(portfolio_id, "BUY", -cost, symbol, shares)
-    _invalidate_stats("portfolio", portfolio_id)
-
-
-def sell_stock(username, portfolio_id, symbol, shares, price):
-    p = _owned_portfolio(username, portfolio_id)
-    held = get_shares_held(portfolio_id, symbol)
-    if shares > held:
-        raise ValueError(f"You only hold {held} shares of {symbol}")
-    p["cash"] += price * shares
-    if held == shares:
-        del _holdings[portfolio_id][symbol]
-    else:
-        _holdings[portfolio_id][symbol] = held - shares
-    _record(portfolio_id, "SELL", price * shares, symbol, shares)
-    _invalidate_stats("portfolio", portfolio_id)
-
-
-# ---------------------------------------------------------------------------
-# Stocks (REAL queries on the `stocks` table): S6 browser, S8 detail, prices
+# Stocks: S6 browser, S8 detail, prices
 # ---------------------------------------------------------------------------
 
 @_db
@@ -507,16 +246,22 @@ def add_stock_data(symbol, day, open_, high, low, close, volume, overwrite=False
         "close = EXCLUDED.close, volume = EXCLUDED.volume"
         if overwrite else "DO NOTHING"
     )
-    cur = get_connection().execute(
-        f"""
-        INSERT INTO stocks (symbol, timestamp, open, high, low, close, volume)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (symbol, timestamp) {conflict}
-        """,
-        (symbol, day, open_, high, low, close, volume),
-    )
-    if cur.rowcount == 0:
-        raise ValueError(f"{symbol} already has data for {day}")
+    conn = get_connection()
+    with conn.transaction():
+        cur = conn.execute(
+            f"""
+            INSERT INTO stocks (symbol, timestamp, open, high, low, close, volume)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (symbol, timestamp) {conflict}
+            """,
+            (symbol, day, open_, high, low, close, volume),
+        )
+        if cur.rowcount == 0:
+            raise ValueError(f"{symbol} already has data for {day}")
+        # Cached statistics covering this day are now out of date (Beta uses every stock's returns).
+        conn.execute(
+            "DELETE FROM statistics_cache WHERE %s BETWEEN start_date AND end_date", (day,)
+        )
     return True
 
 
@@ -587,68 +332,464 @@ def predict_prices(symbol, trading_days, method="linear"):
     ).fetchall()
 
 
-# ---------------------------------------------------------------------------
-# Statistics (COV, Beta, covariance/correlation matrix), cached
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Portfolios: S3 Portfolios, S4 Portfolio Detail, S5 Transactions, S7 Statistics
+#
+# A portfolio's stocks and transactions hang off its holding: the holding_access row
+# with character = 'holder' links portfolios.portfolio_id to holdings.holding_id.
+# ===========================================================================
 
-def _daily_returns(symbol, start, end):
-    rows = _sim_rows(symbol, start, end)
-    return {b["date"]: b["close"] / a["close"] - 1 for a, b in zip(rows, rows[1:])}
+def _check_positive_money(amount, what="Amount"):
+    if not isinstance(amount, Decimal):
+        amount = Decimal(str(amount))
+    if amount <= 0:
+        raise ValueError(f"{what} must be greater than 0")
+    if amount.as_tuple().exponent < -2:
+        raise ValueError(f"{what}: at most 2 decimal places")
+    return amount
 
 
+def _check_shares(shares):
+    if not isinstance(shares, int) or isinstance(shares, bool) or shares <= 0:
+        raise ValueError("Shares must be a whole number greater than 0")
+    return shares
+
+
+def _owned_portfolio_row(conn, username, portfolio_id, lock=False):
+    """{"portfolio_id", "name", "cash", "holding_id"} of the user's portfolio, or ValueError.
+
+    lock=True holds a row lock on the portfolio until the surrounding transaction ends,
+    so two trades on the same portfolio can't both spend the same cash.
+    """
+    row = conn.execute(
+        """
+        SELECT p.portfolio_id, p.name, p.cash, a.holding_id
+        FROM portfolios AS p
+        JOIN holding_access AS a ON a.portfolio_id = p.portfolio_id AND a.character = 'holder'
+        WHERE p.portfolio_id = %s AND p.username = %s
+        """ + (" FOR UPDATE OF p" if lock else ""),
+        (portfolio_id, username),
+    ).fetchone()
+    if row is None:
+        raise ValueError("Portfolio not found")
+    return row
+
+
+def _add_transaction(conn, holding_id, kind, amount, symbol=None, shares=None):
+    conn.execute(
+        """INSERT INTO transactions (holding_id, symbol, shares, type, amount)
+           VALUES (%s, %s, %s, %s, %s)""",
+        (holding_id, symbol, shares, kind, amount),
+    )
+
+
+def _clear_statistics(conn, holding_id):
+    conn.execute("DELETE FROM statistics_cache WHERE holding_id = %s", (holding_id,))
+
+
+# Present market value = shares x latest close in `stocks` (rounded to cents).
+_PORTFOLIO_SUMMARY_SQL = """
+SELECT p.portfolio_id, p.name, p.cash,
+       COALESCE(SUM(hs.shares * ROUND(lc.close::numeric, 2)), 0) AS holdings_value,
+       COUNT(hs.symbol) AS stock_count,
+       MAX(lc.timestamp) AS prices_as_of
+FROM portfolios AS p
+JOIN holding_access AS a ON a.portfolio_id = p.portfolio_id AND a.character = 'holder'
+LEFT JOIN holding_stocks AS hs ON hs.holding_id = a.holding_id
+LEFT JOIN LATERAL (SELECT s.close, s.timestamp FROM stocks AS s
+                   WHERE s.symbol = hs.symbol
+                   ORDER BY s.timestamp DESC LIMIT 1) AS lc ON TRUE
+WHERE p.username = %(username)s {extra}
+GROUP BY p.portfolio_id
+ORDER BY p.portfolio_id
+"""
+
+
+def _with_total(row):
+    return {**row, "total_value": row["cash"] + row["holdings_value"]}
+
+
+# -- S3 Portfolios -------------------------------------------------------------
+
+@_db
+def get_portfolios(username):
+    """All of the user's portfolios with cash, holdings value, total value and stock count."""
+    rows = get_connection().execute(
+        _PORTFOLIO_SUMMARY_SQL.format(extra=""), {"username": username}
+    ).fetchall()
+    return [_with_total(r) for r in rows]
+
+
+@_db
+def get_portfolio(username, portfolio_id):
+    """One portfolio summary, or None if it doesn't exist or isn't the user's."""
+    row = get_connection().execute(
+        _PORTFOLIO_SUMMARY_SQL.format(extra="AND p.portfolio_id = %(portfolio_id)s"),
+        {"username": username, "portfolio_id": portfolio_id},
+    ).fetchone()
+    return _with_total(row) if row else None
+
+
+def _name_taken(conn, username, name, except_id=None):
+    row = conn.execute(
+        """SELECT 1 FROM portfolios
+           WHERE username = %s AND lower(name) = lower(%s) AND portfolio_id IS DISTINCT FROM %s""",
+        (username, name, except_id),
+    ).fetchone()
+    return row is not None
+
+
+@_db
+def create_portfolio(username, name):
+    """Create an empty portfolio ($0 cash) and its holding. Returns the new portfolio_id."""
+    name = name.strip()
+    if not 1 <= len(name) <= 50:
+        raise ValueError("Name must be 1–50 characters")
+    conn = get_connection()
+    with conn.transaction():
+        if _name_taken(conn, username, name):
+            raise ValueError(f'You already have a portfolio named "{name}"')
+        portfolio_id = conn.execute(
+            "INSERT INTO portfolios (username, name) VALUES (%s, %s) RETURNING portfolio_id",
+            (username, name),
+        ).fetchone()["portfolio_id"]
+        holding_id = conn.execute(
+            "INSERT INTO holdings DEFAULT VALUES RETURNING holding_id"
+        ).fetchone()["holding_id"]
+        conn.execute(
+            """INSERT INTO holding_access (username, holding_id, portfolio_id, character)
+               VALUES (%s, %s, %s, 'holder')""",
+            (username, holding_id, portfolio_id),
+        )
+    return portfolio_id
+
+
+@_db
+def rename_portfolio(username, portfolio_id, name):
+    name = name.strip()
+    if not 1 <= len(name) <= 50:
+        raise ValueError("Name must be 1–50 characters")
+    conn = get_connection()
+    with conn.transaction():
+        _owned_portfolio_row(conn, username, portfolio_id, lock=True)
+        if _name_taken(conn, username, name, except_id=portfolio_id):
+            raise ValueError(f'You already have a portfolio named "{name}"')
+        conn.execute("UPDATE portfolios SET name = %s WHERE portfolio_id = %s", (name, portfolio_id))
+
+
+@_db
+def delete_portfolio(username, portfolio_id):
+    """Allowed only for an empty portfolio (no stocks, $0 cash), and never the user's last one."""
+    conn = get_connection()
+    with conn.transaction():
+        p = _owned_portfolio_row(conn, username, portfolio_id, lock=True)
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM portfolios WHERE username = %s", (username,)
+        ).fetchone()["n"]
+        if count <= 1:
+            raise ValueError("You can't delete your only portfolio")
+        has_stocks = conn.execute(
+            "SELECT 1 FROM holding_stocks WHERE holding_id = %s LIMIT 1", (p["holding_id"],)
+        ).fetchone()
+        if has_stocks or p["cash"] != 0:
+            raise ValueError("Sell all holdings and move all cash out before deleting")
+        # Deleting the holding cascades to its access row, transactions and cached statistics.
+        conn.execute("DELETE FROM holdings WHERE holding_id = %s", (p["holding_id"],))
+        conn.execute("DELETE FROM portfolios WHERE portfolio_id = %s", (portfolio_id,))
+
+
+# -- S4 Portfolio detail: holdings and cash -----------------------------------------
+
+@_db
+def get_holdings(username, portfolio_id):
+    """Stocks in a portfolio, valued at each stock's latest close."""
+    conn = get_connection()
+    p = _owned_portfolio_row(conn, username, portfolio_id)
+    return conn.execute(
+        """
+        SELECT hs.symbol, hs.shares,
+               ROUND(lc.close::numeric, 2) AS last_close,
+               lc.timestamp AS close_date,
+               hs.shares * ROUND(lc.close::numeric, 2) AS market_value
+        FROM holding_stocks AS hs
+        LEFT JOIN LATERAL (SELECT s.close, s.timestamp FROM stocks AS s
+                           WHERE s.symbol = hs.symbol
+                           ORDER BY s.timestamp DESC LIMIT 1) AS lc ON TRUE
+        WHERE hs.holding_id = %s
+        ORDER BY hs.symbol
+        """,
+        (p["holding_id"],),
+    ).fetchall()
+
+
+@_db
+def deposit(username, portfolio_id, amount):
+    """Deposit from an external bank account."""
+    amount = _check_positive_money(amount)
+    conn = get_connection()
+    with conn.transaction():
+        p = _owned_portfolio_row(conn, username, portfolio_id, lock=True)
+        conn.execute("UPDATE portfolios SET cash = cash + %s WHERE portfolio_id = %s", (amount, portfolio_id))
+        _add_transaction(conn, p["holding_id"], "deposit", amount)
+
+
+@_db
+def withdraw(username, portfolio_id, amount):
+    """Withdraw to an external bank account."""
+    amount = _check_positive_money(amount)
+    conn = get_connection()
+    with conn.transaction():
+        p = _owned_portfolio_row(conn, username, portfolio_id, lock=True)
+        if amount > p["cash"]:
+            raise ValueError(f"Insufficient cash: have ${p['cash']:,.2f}")
+        conn.execute("UPDATE portfolios SET cash = cash - %s WHERE portfolio_id = %s", (amount, portfolio_id))
+        _add_transaction(conn, p["holding_id"], "withdraw", -amount)
+
+
+@_db
+def transfer(username, from_portfolio_id, to_portfolio_id, amount):
+    """Move cash between two of the user's portfolios."""
+    amount = _check_positive_money(amount)
+    if from_portfolio_id == to_portfolio_id:
+        raise ValueError("Source and destination must differ")
+    conn = get_connection()
+    with conn.transaction():
+        # Lock both rows in id order so two opposite transfers can't deadlock.
+        first, second = sorted((from_portfolio_id, to_portfolio_id))
+        locked = {pid: _owned_portfolio_row(conn, username, pid, lock=True) for pid in (first, second)}
+        src, dst = locked[from_portfolio_id], locked[to_portfolio_id]
+        if amount > src["cash"]:
+            raise ValueError(f"Insufficient cash in {src['name']}: have ${src['cash']:,.2f}")
+        conn.execute("UPDATE portfolios SET cash = cash - %s WHERE portfolio_id = %s", (amount, from_portfolio_id))
+        conn.execute("UPDATE portfolios SET cash = cash + %s WHERE portfolio_id = %s", (amount, to_portfolio_id))
+        _add_transaction(conn, src["holding_id"], "transfer", -amount)
+        _add_transaction(conn, dst["holding_id"], "transfer", amount)
+
+
+# -- S5 Transactions: buy, sell, history ------------------------------------------
+
+@_db
+def get_transactions(username, portfolio_id):
+    """All transactions of a portfolio, newest first.
+
+    Each row: transaction_id, timestamp, type (BUY/SELL/DEPOSIT/WITHDRAW/TRANSFER), symbol,
+    shares, amount (signed change to cash), price (|amount| / shares for trades) and
+    cash_after (the cash balance right after that transaction).
+    """
+    conn = get_connection()
+    p = _owned_portfolio_row(conn, username, portfolio_id)
+    return conn.execute(
+        """
+        SELECT t.transaction_id, t.timestamp, upper(t.type) AS type, t.symbol, t.shares, t.amount,
+               CASE WHEN t.shares IS NOT NULL THEN ROUND(ABS(t.amount) / t.shares, 2) END AS price,
+               -- cash now, minus everything that happened after this transaction
+               %(cash)s - COALESCE(SUM(t.amount) OVER (
+                   ORDER BY t.timestamp DESC, t.transaction_id DESC
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS cash_after
+        FROM transactions AS t
+        WHERE t.holding_id = %(holding_id)s
+        ORDER BY t.timestamp DESC, t.transaction_id DESC
+        """,
+        {"cash": p["cash"], "holding_id": p["holding_id"]},
+    ).fetchall()
+
+
+@_db
+def get_shares_held(username, portfolio_id, symbol):
+    conn = get_connection()
+    p = _owned_portfolio_row(conn, username, portfolio_id)
+    row = conn.execute(
+        "SELECT shares FROM holding_stocks WHERE holding_id = %s AND symbol = %s",
+        (p["holding_id"], symbol),
+    ).fetchone()
+    return row["shares"] if row else 0
+
+
+@_db
+def buy_stock(username, portfolio_id, symbol, shares, price):
+    """Spend shares x price of the portfolio's cash on a stock."""
+    shares = _check_shares(shares)
+    price = _check_positive_money(price, "Price")
+    cost = price * shares
+    conn = get_connection()
+    with conn.transaction():
+        p = _owned_portfolio_row(conn, username, portfolio_id, lock=True)
+        if not conn.execute("SELECT 1 FROM stocks WHERE symbol = %s LIMIT 1", (symbol,)).fetchone():
+            raise ValueError(f"Unknown stock symbol {symbol}")
+        if cost > p["cash"]:
+            raise ValueError(f"Insufficient cash: need ${cost:,.2f}, have ${p['cash']:,.2f}")
+        conn.execute("UPDATE portfolios SET cash = cash - %s WHERE portfolio_id = %s", (cost, portfolio_id))
+        conn.execute(
+            """INSERT INTO holding_stocks (holding_id, symbol, shares) VALUES (%s, %s, %s)
+               ON CONFLICT (holding_id, symbol) DO UPDATE
+               SET shares = holding_stocks.shares + EXCLUDED.shares""",
+            (p["holding_id"], symbol, shares),
+        )
+        _add_transaction(conn, p["holding_id"], "buy", -cost, symbol, shares)
+        _clear_statistics(conn, p["holding_id"])
+
+
+@_db
+def sell_stock(username, portfolio_id, symbol, shares, price):
+    """Sell shares of a stock the portfolio holds; the money goes into its cash."""
+    shares = _check_shares(shares)
+    price = _check_positive_money(price, "Price")
+    conn = get_connection()
+    with conn.transaction():
+        p = _owned_portfolio_row(conn, username, portfolio_id, lock=True)
+        row = conn.execute(
+            "SELECT shares FROM holding_stocks WHERE holding_id = %s AND symbol = %s FOR UPDATE",
+            (p["holding_id"], symbol),
+        ).fetchone()
+        held = row["shares"] if row else 0
+        if shares > held:
+            raise ValueError(f"You only hold {held} shares of {symbol}")
+        if shares == held:
+            conn.execute(
+                "DELETE FROM holding_stocks WHERE holding_id = %s AND symbol = %s", (p["holding_id"], symbol)
+            )
+        else:
+            conn.execute(
+                "UPDATE holding_stocks SET shares = shares - %s WHERE holding_id = %s AND symbol = %s",
+                (shares, p["holding_id"], symbol),
+            )
+        conn.execute(
+            "UPDATE portfolios SET cash = cash + %s WHERE portfolio_id = %s", (price * shares, portfolio_id)
+        )
+        _add_transaction(conn, p["holding_id"], "sell", price * shares, symbol, shares)
+        _clear_statistics(conn, p["holding_id"])
+
+
+# -- S7 Statistics (computed in the database, cached) -------------------------------
+
+# Per stock over [start, end]: mean and standard deviation of the close, the coefficient of
+# variation (std / mean), and Beta = slope of the stock's daily return against the market's.
+# The market is the equal-weighted average daily return of every stock in the table.
+_STOCK_STATS_SQL = """
+WITH px AS (
+    SELECT symbol, timestamp, close,
+           close / LAG(close) OVER (PARTITION BY symbol ORDER BY timestamp) - 1 AS r
+    FROM stocks
+    WHERE timestamp BETWEEN %(start)s AND %(end)s AND close > 0
+), market AS (
+    SELECT timestamp, AVG(r) AS mr FROM px WHERE r IS NOT NULL GROUP BY timestamp
+)
+SELECT hs.symbol, hs.shares,
+       AVG(px.close) AS mean_close,
+       STDDEV_SAMP(px.close) AS std_dev,
+       STDDEV_SAMP(px.close) / NULLIF(AVG(px.close), 0) AS cov,
+       REGR_SLOPE(px.r, market.mr) AS beta,
+       COUNT(px.close) AS observations
+FROM holding_stocks AS hs
+LEFT JOIN px ON px.symbol = hs.symbol
+LEFT JOIN market ON market.timestamp = px.timestamp
+WHERE hs.holding_id = %(holding_id)s
+GROUP BY hs.symbol, hs.shares
+ORDER BY hs.symbol
+"""
+
+# Covariance and correlation of daily returns for every pair of the holding's stocks.
+_MATRIX_SQL = """
+WITH r AS (
+    SELECT symbol, timestamp,
+           close / LAG(close) OVER (PARTITION BY symbol ORDER BY timestamp) - 1 AS r
+    FROM stocks
+    WHERE symbol IN (SELECT symbol FROM holding_stocks WHERE holding_id = %(holding_id)s)
+      AND timestamp BETWEEN %(start)s AND %(end)s AND close > 0
+)
+SELECT a.symbol AS a, b.symbol AS b,
+       COVAR_SAMP(a.r, b.r) AS covariance,
+       CORR(a.r, b.r) AS correlation
+FROM r AS a
+JOIN r AS b ON a.timestamp = b.timestamp
+GROUP BY a.symbol, b.symbol
+"""
+
+
+def _compute_statistics(conn, holding_id, start, end):
+    """Compute the statistics in SQL. Returns a JSON-friendly dict (matrix as a list of pairs)."""
+    days = conn.execute(
+        "SELECT COUNT(DISTINCT timestamp) AS n FROM stocks WHERE timestamp BETWEEN %s AND %s",
+        (start, end),
+    ).fetchone()["n"]
+    if days < 2:
+        raise ValueError("Not enough data in this interval (need at least 2 trading days)")
+    params = {"holding_id": holding_id, "start": start, "end": end}
+    stocks = conn.execute(_STOCK_STATS_SQL, params).fetchall()
+    pairs = conn.execute(_MATRIX_SQL, params).fetchall()
+    return {
+        "symbols": [s["symbol"] for s in stocks],
+        "stocks": stocks,
+        "pairs": [[p["a"], p["b"], p["covariance"], p["correlation"]] for p in pairs],
+    }
+
+
+@_db
 def get_statistics(username, subject_type, subject_id, start, end, force=False):
-    """SIMULATED statistics of a portfolio (or, later, a stock list) over [start, end].
+    """COV and Beta of each stock and the covariance/correlation matrix, over [start, end].
 
-    Returns {"name", "computed_at", "cached", "symbols", "stocks": [...], "covariance": {(a, b): v},
-    "correlation": {(a, b): v}}. Uses the cache unless force=True.
-    Raises ValueError if there is not enough data.
+    Results are cached in statistics_cache per (holding, start, end); force=True recomputes.
+    Returns {"name", "computed_at", "cached", "symbols", "stocks": [...],
+    "covariance": {(a, b): v}, "correlation": {(a, b): v}}.
+    Raises ValueError for an interval with too little data or a subject the user can't access.
     """
     if subject_type != "portfolio":
         raise ValueError("Stock list statistics are not available yet")
-    p = _owned_portfolio(username, subject_id)
-    key = (subject_type, subject_id, start, end)
-    if not force and key in _stats_cache:
-        return {**_stats_cache[key], "cached": True}
+    if start >= end:
+        raise ValueError("Start date must be before end date")
+    conn = get_connection()
+    p = _owned_portfolio_row(conn, username, subject_id)
+    key = (p["holding_id"], start, end)
 
-    time.sleep(0.5)  # simulate a slow in-database computation
-    holdings = _holdings.get(subject_id, {})
-    symbols = sorted(holdings)
-    returns = {s: _daily_returns(s, start, end) for s in set(_SIM_MARKET) | set(symbols)}
-    days = sorted(set().union(*(r.keys() for r in returns.values())))
-    if len(days) < 2:
-        raise ValueError("Not enough data in this interval (need at least 2 trading days)")
-    market = {d: statistics.mean(returns[s][d] for s in returns if d in returns[s]) for d in days}
-    market_var = statistics.variance(market.values())
+    row = None if force else conn.execute(
+        """SELECT statistics, computed_at FROM statistics_cache
+           WHERE holding_id = %s AND start_date = %s AND end_date = %s""",
+        key,
+    ).fetchone()
+    cached = row is not None
+    if not cached:
+        stats = _compute_statistics(conn, p["holding_id"], start, end)
+        row = conn.execute(
+            """INSERT INTO statistics_cache (holding_id, start_date, end_date, statistics)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT (holding_id, start_date, end_date)
+               DO UPDATE SET statistics = EXCLUDED.statistics, computed_at = now()
+               RETURNING statistics, computed_at""",
+            (*key, Jsonb(stats, dumps=_json_dumps)),
+        ).fetchone()
 
-    stocks = []
-    for s in symbols:
-        closes = [r["close"] for r in _sim_rows(s, start, end)]
-        r_s = [returns[s][d] for d in days]
-        mean, std = statistics.mean(closes), statistics.stdev(closes)
-        stocks.append({
-            "symbol": s,
-            "shares": holdings[s],
-            "mean_close": _money(mean),
-            "std_dev": _money(std),
-            "cov": std / mean,
-            "beta": statistics.covariance(r_s, [market[d] for d in days]) / market_var,
-            "observations": len(closes),
-        })
-
-    covariance, correlation = {}, {}
-    for a in symbols:
-        for b in symbols:
-            ra, rb = [returns[a][d] for d in days], [returns[b][d] for d in days]
-            covariance[(a, b)] = statistics.covariance(ra, rb)
-            correlation[(a, b)] = statistics.correlation(ra, rb)
-
-    result = {
+    stats = row["statistics"]
+    return {
         "name": p["name"],
-        "computed_at": datetime.now().replace(microsecond=0),
-        "symbols": symbols,
-        "stocks": stocks,
-        "covariance": covariance,
-        "correlation": correlation,
+        "computed_at": row["computed_at"],
+        "cached": cached,
+        "symbols": stats["symbols"],
+        "stocks": stats["stocks"],
+        "covariance": {(a, b): cov for a, b, cov, _ in stats["pairs"]},
+        "correlation": {(a, b): corr for a, b, _, corr in stats["pairs"]},
     }
-    _stats_cache[key] = result
-    return {**result, "cached": False}
+
+
+def _json_dumps(obj):
+    return json.dumps(obj, default=lambda v: float(v) if isinstance(v, Decimal) else str(v))
+
+
+# -- S2 Home --------------------------------------------------------------------
+
+@_db
+def get_home_summary(username):
+    """Net worth over all portfolios, plus counts of stock lists and pending friend requests."""
+    portfolios = get_portfolios(username)
+    counts = get_connection().execute(
+        """SELECT
+             (SELECT COUNT(*) FROM holding_access
+              WHERE username = %(u)s AND character = 'owner') AS stock_list_count,
+             (SELECT COUNT(*) FROM friend_requests
+              WHERE receiver = %(u)s AND status = 'requesting') AS pending_requests""",
+        {"u": username},
+    ).fetchone()
+    return {
+        "net_worth": sum((p["total_value"] for p in portfolios), Decimal("0")),
+        "portfolio_count": len(portfolios),
+        **counts,
+    }

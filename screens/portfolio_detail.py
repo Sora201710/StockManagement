@@ -62,7 +62,7 @@ class PortfolioDetailScreen(AppScreen):
             f"[b]Total market value:[/b] {fmt_money(p['total_value'])}\n"
             f"[dim]{as_of}[/dim]"
         )
-        self.query_one(HoldingsTable).load(query.get_holdings(self.portfolio_id))
+        self.query_one(HoldingsTable).load(query.get_holdings(self.username, self.portfolio_id))
 
     def on_data_table_row_selected(self) -> None:
         self._view_stock()
@@ -102,7 +102,7 @@ class PortfolioDetailScreen(AppScreen):
         symbol, shares, price = order["symbol"], order["shares"], order["price"]
         try:
             query.buy_stock(self.username, self.portfolio_id, symbol, shares, price)
-        except ValueError as e:
+        except (ValueError, query.DBError) as e:
             self.notify(str(e), severity="error")
             return
         self.notify(f"Bought {shares} {symbol} for {fmt_money(shares * price)}")
@@ -128,7 +128,7 @@ class PortfolioDetailScreen(AppScreen):
                 query.withdraw(self.username, self.portfolio_id, amount)
             else:
                 query.transfer(self.username, self.portfolio_id, other, amount)
-        except ValueError as e:
+        except (ValueError, query.DBError) as e:
             self.notify(str(e), severity="error")
             return
         self.notify(f"{mode.capitalize()} of {fmt_money(amount)} done")

@@ -95,7 +95,7 @@ class PortfoliosScreen(AppScreen):
         """Call a query.py function, show its error (if any) and refresh."""
         try:
             action()
-        except ValueError as e:
+        except (ValueError, query.DBError) as e:
             self.notify(str(e), severity="error")
             return
         self.notify(success)

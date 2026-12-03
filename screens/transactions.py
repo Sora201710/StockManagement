@@ -170,7 +170,9 @@ class TransactionsScreen(AppScreen):
         if symbol is None:
             estimate.update("")
             return
-        held = query.get_shares_held(self.portfolio_id, symbol)
+        held = self.safe(query.get_shares_held, self.username, self.portfolio_id, symbol)
+        if held is None:
+            return
         lines = [f"You hold {held} shares of {symbol}"]
         values = self._form_values(show_errors=False)
         if values:
@@ -184,7 +186,7 @@ class TransactionsScreen(AppScreen):
         if values is None:
             return
         symbol, shares, price = values
-        if event.button.id == "sell" and shares == query.get_shares_held(self.portfolio_id, symbol) > 0:
+        if event.button.id == "sell" and shares == self.safe(query.get_shares_held, self.username, self.portfolio_id, symbol):
             self.app.push_screen(
                 ConfirmDialog(f"Sell all {shares} shares of {symbol}?"),
                 lambda ok: ok and self._trade("sell", symbol, shares, price),
@@ -196,7 +198,7 @@ class TransactionsScreen(AppScreen):
         action = query.buy_stock if side == "buy" else query.sell_stock
         try:
             action(self.username, self.portfolio_id, symbol, shares, price)
-        except ValueError as e:
+        except (ValueError, query.DBError) as e:
             self.query_one("#trade-error", Static).update(str(e))
             return
         verb = "Bought" if side == "buy" else "Sold"

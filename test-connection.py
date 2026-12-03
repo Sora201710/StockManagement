@@ -8,6 +8,8 @@ so running the tests never changes what is stored in the database.
 """
 
 import unittest
+from datetime import date
+from decimal import Decimal
 
 import psycopg
 from psycopg.rows import dict_row
@@ -295,14 +297,12 @@ class TestPasswordHashing(unittest.TestCase):
                 self.assertFalse(query.verify_password("secret123", bad))
 
 
-class TestAuthQueries(unittest.TestCase):
-    """query.register_user / authenticate against the real tables.
+class QueryTestCase(unittest.TestCase):
+    """Base for tests of query.py functions against the real database.
 
     Each test runs inside a transaction on query.py's own connection and is rolled back,
-    so no test users are left behind.
+    so nothing a test creates (users, portfolios, trades, stock rows) is left behind.
     """
-
-    USER, PASSWORD = "zz_test_login", "correct-horse-1"
 
     @classmethod
     def setUpClass(cls):
@@ -317,6 +317,12 @@ class TestAuthQueries(unittest.TestCase):
 
     def tearDown(self):
         self.transaction.__exit__(None, None, None)
+
+
+class TestAuthQueries(QueryTestCase):
+    """query.register_user / authenticate against the real tables."""
+
+    USER, PASSWORD = "zz_test_login", "correct-horse-1"
 
     def stored_password(self, username):
         row = self.conn.execute("SELECT password FROM users WHERE username = %s", (username,)).fetchone()
@@ -378,6 +384,362 @@ class TestAuthQueries(unittest.TestCase):
 
     def test_login_unknown_user(self):
         self.assertIsNone(query.authenticate("zz_nobody_here", self.PASSWORD))
+
+
+class PortfolioTestCase(QueryTestCase):
+    """Starts each test with a registered user who has an empty "Main" portfolio."""
+
+    USER, OTHER = "zz_test_owner", "zz_test_other"
+
+    def setUp(self):
+        super().setUp()
+        query.register_user(self.USER, "owner-pass-1")
+        query.register_user(self.OTHER, "other-pass-1")
+        self.pid = query.get_portfolios(self.USER)[0]["portfolio_id"]
+        self.other_pid = query.get_portfolios(self.OTHER)[0]["portfolio_id"]
+
+    def cash(self, pid=None):
+        return query.get_portfolio(self.USER, pid or self.pid)["cash"]
+
+    def fund(self, amount="10000"):
+        query.deposit(self.USER, self.pid, Decimal(amount))
+
+
+class TestPortfolioQueries(PortfolioTestCase):
+    """S3 Portfolios and S4 Portfolio Detail."""
+
+    def test_new_user_has_empty_main_portfolio(self):
+        portfolios = query.get_portfolios(self.USER)
+        self.assertEqual(len(portfolios), 1)
+        p = portfolios[0]
+        self.assertEqual((p["name"], p["cash"], p["holdings_value"], p["total_value"], p["stock_count"]),
+                         ("Main", 0, 0, 0, 0))
+        self.assertIsNone(p["prices_as_of"])
+        self.assertEqual(query.get_holdings(self.USER, self.pid), [])
+
+    def test_create_portfolio(self):
+        pid = query.create_portfolio(self.USER, "Growth")
+        names = [p["name"] for p in query.get_portfolios(self.USER)]
+        self.assertEqual(names, ["Main", "Growth"])
+        self.assertEqual(query.get_portfolio(self.USER, pid)["cash"], 0)
+
+    def test_create_rejects_duplicate_or_bad_names(self):
+        for name in ("Main", "main", "", " ", "x" * 51):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    query.create_portfolio(self.USER, name)
+
+    def test_same_name_allowed_for_different_users(self):
+        query.create_portfolio(self.USER, "Growth")
+        query.create_portfolio(self.OTHER, "Growth")  # no error
+
+    def test_rename_portfolio(self):
+        query.rename_portfolio(self.USER, self.pid, "Savings")
+        self.assertEqual(query.get_portfolio(self.USER, self.pid)["name"], "Savings")
+        query.rename_portfolio(self.USER, self.pid, "SAVINGS")  # renaming to itself in a new case is fine
+
+    def test_rename_to_taken_name_rejected(self):
+        query.create_portfolio(self.USER, "Growth")
+        with self.assertRaisesRegex(ValueError, "already have"):
+            query.rename_portfolio(self.USER, self.pid, "growth")
+
+    def test_cannot_delete_only_portfolio(self):
+        with self.assertRaisesRegex(ValueError, "only portfolio"):
+            query.delete_portfolio(self.USER, self.pid)
+
+    def test_cannot_delete_portfolio_with_cash_or_stocks(self):
+        query.create_portfolio(self.USER, "Growth")
+        self.fund("100")
+        with self.assertRaisesRegex(ValueError, "Sell all"):
+            query.delete_portfolio(self.USER, self.pid)
+        query.buy_stock(self.USER, self.pid, "AAPL", 1, Decimal("100"))  # cash now 0, 1 share held
+        with self.assertRaisesRegex(ValueError, "Sell all"):
+            query.delete_portfolio(self.USER, self.pid)
+
+    def test_delete_empty_portfolio_removes_its_holding(self):
+        pid = query.create_portfolio(self.USER, "Growth")
+        holding = self.conn.execute(
+            "SELECT holding_id FROM holding_access WHERE portfolio_id = %s", (pid,)
+        ).fetchone()["holding_id"]
+        query.delete_portfolio(self.USER, pid)
+        self.assertIsNone(query.get_portfolio(self.USER, pid))
+        self.assertIsNone(self.conn.execute("SELECT 1 FROM holdings WHERE holding_id = %s", (holding,)).fetchone())
+
+    def test_deposit_and_withdraw(self):
+        query.deposit(self.USER, self.pid, Decimal("500.25"))
+        query.withdraw(self.USER, self.pid, Decimal("100.25"))
+        self.assertEqual(self.cash(), Decimal("400.00"))
+
+    def test_withdraw_more_than_cash_rejected(self):
+        self.fund("50")
+        with self.assertRaisesRegex(ValueError, "Insufficient cash"):
+            query.withdraw(self.USER, self.pid, Decimal("50.01"))
+        self.assertEqual(self.cash(), Decimal("50.00"))
+
+    def test_bad_amounts_rejected(self):
+        for amount in ("0", "-5", "1.234"):
+            with self.subTest(amount=amount):
+                with self.assertRaises(ValueError):
+                    query.deposit(self.USER, self.pid, Decimal(amount))
+
+    def test_transfer_between_own_portfolios(self):
+        self.fund("300")
+        pid2 = query.create_portfolio(self.USER, "Growth")
+        query.transfer(self.USER, self.pid, pid2, Decimal("120"))
+        self.assertEqual((self.cash(), self.cash(pid2)), (Decimal("180.00"), Decimal("120.00")))
+
+    def test_transfer_rules(self):
+        self.fund("100")
+        pid2 = query.create_portfolio(self.USER, "Growth")
+        with self.assertRaisesRegex(ValueError, "Insufficient"):
+            query.transfer(self.USER, self.pid, pid2, Decimal("100.01"))
+        with self.assertRaisesRegex(ValueError, "differ"):
+            query.transfer(self.USER, self.pid, self.pid, Decimal("1"))
+        with self.assertRaisesRegex(ValueError, "not found"):  # someone else's portfolio
+            query.transfer(self.USER, self.pid, self.other_pid, Decimal("1"))
+        self.assertEqual(self.cash(), Decimal("100.00"))
+
+    def test_other_users_portfolio_is_private(self):
+        self.assertIsNone(query.get_portfolio(self.USER, self.other_pid))
+        self.assertNotIn(self.other_pid, [p["portfolio_id"] for p in query.get_portfolios(self.USER)])
+        for action in (
+            lambda: query.get_holdings(self.USER, self.other_pid),
+            lambda: query.deposit(self.USER, self.other_pid, Decimal("1")),
+            lambda: query.rename_portfolio(self.USER, self.other_pid, "Mine"),
+            lambda: query.get_transactions(self.USER, self.other_pid),
+        ):
+            with self.assertRaisesRegex(ValueError, "not found"):
+                action()
+
+    def test_holdings_valued_at_latest_close(self):
+        self.fund()
+        query.buy_stock(self.USER, self.pid, "AAPL", 3, Decimal("100"))
+        latest = query.get_latest_price("AAPL")
+        [h] = query.get_holdings(self.USER, self.pid)
+        expected = Decimal(f"{latest['close']:.2f}")
+        self.assertEqual((h["symbol"], h["shares"], h["last_close"], h["close_date"]),
+                         ("AAPL", 3, expected, latest["date"]))
+        self.assertEqual(h["market_value"], expected * 3)
+        p = query.get_portfolio(self.USER, self.pid)
+        self.assertEqual(p["holdings_value"], expected * 3)
+        self.assertEqual(p["total_value"], p["cash"] + expected * 3)
+
+
+    def test_home_summary(self):
+        self.fund("1000")
+        query.create_portfolio(self.USER, "Growth")
+        self.conn.execute(
+            "INSERT INTO friend_requests (sender, receiver, status) VALUES (%s, %s, 'requesting')",
+            (self.OTHER, self.USER),
+        )
+        s = query.get_home_summary(self.USER)
+        self.assertEqual(s, {"net_worth": Decimal("1000.00"), "portfolio_count": 2,
+                             "stock_list_count": 0, "pending_requests": 1})
+
+
+class TestTradingQueries(PortfolioTestCase):
+    """S5 Transactions: buy, sell and transaction history."""
+
+    def setUp(self):
+        super().setUp()
+        self.fund("10000")
+
+    def test_buy_updates_cash_and_holdings(self):
+        query.buy_stock(self.USER, self.pid, "AAPL", 10, Decimal("150.50"))
+        self.assertEqual(self.cash(), Decimal("8495.00"))
+        self.assertEqual(query.get_shares_held(self.USER, self.pid, "AAPL"), 10)
+
+    def test_buying_more_adds_to_the_holding(self):
+        query.buy_stock(self.USER, self.pid, "AAPL", 10, Decimal("100"))
+        query.buy_stock(self.USER, self.pid, "AAPL", 5, Decimal("100"))
+        self.assertEqual(query.get_shares_held(self.USER, self.pid, "AAPL"), 15)
+        self.assertEqual(len(query.get_holdings(self.USER, self.pid)), 1)
+
+    def test_buy_with_insufficient_cash_changes_nothing(self):
+        with self.assertRaisesRegex(ValueError, "Insufficient cash: need"):
+            query.buy_stock(self.USER, self.pid, "AAPL", 1000, Decimal("100"))
+        self.assertEqual(self.cash(), Decimal("10000.00"))
+        self.assertEqual(query.get_holdings(self.USER, self.pid), [])
+
+    def test_buy_unknown_symbol_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Unknown stock"):
+            query.buy_stock(self.USER, self.pid, "ZZZZZ", 1, Decimal("10"))
+
+    def test_bad_shares_or_price_rejected(self):
+        for shares, price in ((0, "10"), (-1, "10"), (1.5, "10"), (1, "0"), (1, "-3"), (1, "1.001")):
+            with self.subTest(shares=shares, price=price):
+                with self.assertRaises(ValueError):
+                    query.buy_stock(self.USER, self.pid, "AAPL", shares, Decimal(price))
+
+    def test_sell_part_of_a_holding(self):
+        query.buy_stock(self.USER, self.pid, "MSFT", 20, Decimal("80"))
+        query.sell_stock(self.USER, self.pid, "MSFT", 5, Decimal("90"))
+        self.assertEqual(query.get_shares_held(self.USER, self.pid, "MSFT"), 15)
+        self.assertEqual(self.cash(), Decimal("10000") - 20 * 80 + 5 * 90)
+
+    def test_selling_everything_removes_the_holding(self):
+        query.buy_stock(self.USER, self.pid, "MSFT", 20, Decimal("80"))
+        query.sell_stock(self.USER, self.pid, "MSFT", 20, Decimal("80"))
+        self.assertEqual(query.get_holdings(self.USER, self.pid), [])
+        self.assertEqual(self.cash(), Decimal("10000.00"))
+
+    def test_cannot_sell_more_than_held(self):
+        query.buy_stock(self.USER, self.pid, "MSFT", 2, Decimal("80"))
+        with self.assertRaisesRegex(ValueError, "only hold 2"):
+            query.sell_stock(self.USER, self.pid, "MSFT", 3, Decimal("80"))
+        with self.assertRaisesRegex(ValueError, "only hold 0"):
+            query.sell_stock(self.USER, self.pid, "AAPL", 1, Decimal("80"))
+
+    def test_transaction_history(self):
+        pid2 = query.create_portfolio(self.USER, "Growth")
+        query.buy_stock(self.USER, self.pid, "AAPL", 10, Decimal("150"))
+        query.sell_stock(self.USER, self.pid, "AAPL", 4, Decimal("160"))
+        query.withdraw(self.USER, self.pid, Decimal("40"))
+        query.transfer(self.USER, self.pid, pid2, Decimal("1000"))
+
+        history = query.get_transactions(self.USER, self.pid)
+        summary = [(t["type"], t["symbol"], t["shares"], t["price"], t["amount"]) for t in history]
+        self.assertEqual(summary, [  # newest first
+            ("TRANSFER", None, None, None, Decimal("-1000.00")),
+            ("WITHDRAW", None, None, None, Decimal("-40.00")),
+            ("SELL", "AAPL", 4, Decimal("160.00"), Decimal("640.00")),
+            ("BUY", "AAPL", 10, Decimal("150.00"), Decimal("-1500.00")),
+            ("DEPOSIT", None, None, None, Decimal("10000.00")),
+        ])
+        # cash_after is the running balance; the newest row equals the cash now
+        self.assertEqual([t["cash_after"] for t in history],
+                         [Decimal(x) for x in ("8100.00", "9100.00", "9140.00", "8500.00", "10000.00")])
+        self.assertEqual(history[0]["cash_after"], self.cash())
+        [incoming] = query.get_transactions(self.USER, pid2)
+        self.assertEqual((incoming["type"], incoming["amount"]), ("TRANSFER", Decimal("1000.00")))
+
+
+class TestStatisticsQueries(PortfolioTestCase):
+    """S7 Statistics: computed in the database and cached."""
+
+    START, END = date(2017, 2, 7), date(2018, 2, 7)
+
+    def setUp(self):
+        super().setUp()
+        self.fund("100000")
+        query.buy_stock(self.USER, self.pid, "AAPL", 10, Decimal("100"))
+        query.buy_stock(self.USER, self.pid, "MSFT", 20, Decimal("100"))
+
+    def stats(self, **kwargs):
+        return query.get_statistics(self.USER, "portfolio", self.pid, self.START, self.END, **kwargs)
+
+    def daily_returns(self, symbol):
+        rows = query.get_stock_history(symbol, self.START, self.END)
+        return {b["date"]: b["close"] / a["close"] - 1 for a, b in zip(rows, rows[1:])}
+
+    def test_per_stock_values_match_the_price_history(self):
+        s = self.stats()
+        self.assertEqual(s["symbols"], ["AAPL", "MSFT"])
+        for row in s["stocks"]:
+            with self.subTest(symbol=row["symbol"]):
+                closes = [r["close"] for r in query.get_stock_history(row["symbol"], self.START, self.END)]
+                mean = sum(closes) / len(closes)
+                std = (sum((c - mean) ** 2 for c in closes) / (len(closes) - 1)) ** 0.5
+                self.assertEqual(row["observations"], len(closes))
+                self.assertAlmostEqual(row["mean_close"], mean, places=3)
+                self.assertAlmostEqual(row["cov"], std / mean, places=6)
+                self.assertTrue(0 < row["beta"] < 3, row["beta"])
+
+    def test_matrix(self):
+        s = self.stats()
+        corr, cov = s["correlation"], s["covariance"]
+        self.assertAlmostEqual(corr[("AAPL", "AAPL")], 1.0, places=9)
+        self.assertAlmostEqual(corr[("AAPL", "MSFT")], corr[("MSFT", "AAPL")], places=12)
+        self.assertTrue(-1 <= corr[("AAPL", "MSFT")] <= 1)
+        r = list(self.daily_returns("AAPL").values())
+        mean = sum(r) / len(r)
+        variance = sum((x - mean) ** 2 for x in r) / (len(r) - 1)
+        self.assertAlmostEqual(cov[("AAPL", "AAPL")], variance, places=6)
+
+    def test_second_call_comes_from_the_cache(self):
+        first = self.stats()
+        second = self.stats()
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertEqual(first["computed_at"], second["computed_at"])
+        self.assertEqual(first["stocks"], second["stocks"])
+        self.assertFalse(self.stats(force=True)["cached"])
+
+    def test_trading_clears_the_cache(self):
+        self.stats()
+        query.sell_stock(self.USER, self.pid, "MSFT", 20, Decimal("100"))
+        s = self.stats()
+        self.assertFalse(s["cached"])
+        self.assertEqual(s["symbols"], ["AAPL"])
+
+    def test_new_stock_data_clears_covering_cache(self):
+        self.stats()
+        query.add_stock_data("ZZTST", date(2017, 6, 1), 10, 11, 9, 10, 100)
+        self.assertFalse(self.stats()["cached"])
+
+    def test_empty_portfolio_has_no_stocks(self):
+        pid2 = query.create_portfolio(self.USER, "Empty")
+        s = query.get_statistics(self.USER, "portfolio", pid2, self.START, self.END)
+        self.assertEqual((s["symbols"], s["stocks"], s["correlation"]), ([], [], {}))
+
+    def test_interval_rules(self):
+        with self.assertRaisesRegex(ValueError, "Not enough data"):
+            query.get_statistics(self.USER, "portfolio", self.pid, date(2019, 1, 1), date(2019, 3, 1))
+        with self.assertRaisesRegex(ValueError, "before"):
+            query.get_statistics(self.USER, "portfolio", self.pid, self.END, self.START)
+
+    def test_other_users_portfolio_rejected(self):
+        with self.assertRaisesRegex(ValueError, "not found"):
+            query.get_statistics(self.USER, "portfolio", self.other_pid, self.START, self.END)
+
+
+class TestStockQueries(QueryTestCase):
+    """S8 Stock Detail (and S6): prices, history, predictions and adding daily data."""
+
+    def test_latest_price(self):
+        latest = query.get_latest_price("AAPL")
+        self.assertEqual(latest["date"], query.get_latest_date())
+        self.assertGreater(latest["close"], 0)
+        self.assertIsNotNone(latest["prev_close"])
+        self.assertIsNone(query.get_latest_price("ZZZZZ"))
+
+    def test_history_is_ordered_and_in_range(self):
+        start, end = date(2018, 1, 2), date(2018, 1, 31)
+        rows = query.get_stock_history("AAPL", start, end)
+        dates = [r["date"] for r in rows]
+        self.assertEqual(len(rows), 21)  # trading days in January 2018
+        self.assertEqual(dates, sorted(dates))
+        self.assertTrue(all(start <= d <= end for d in dates))
+        self.assertEqual(set(rows[0]), {"date", "open", "high", "low", "close", "volume"})
+        self.assertEqual(query.get_stock_history("AAPL", date(2019, 1, 1), date(2019, 2, 1)), [])
+
+    def test_search(self):
+        self.assertEqual([r["symbol"] for r in query.search_stocks("aap")], ["AAP", "AAPL"])
+        self.assertEqual([r["symbol"] for r in query.search_stocks("BRK")], ["BRK.B"])
+        self.assertEqual(query.search_stocks("A_"), [])  # _ is not a wildcard
+        self.assertEqual(len(query.search_stocks("")), len(query.get_stock_symbols()))
+
+    def test_prediction(self):
+        last = query.get_latest_date()
+        for method in query.PREDICTION_METHODS:
+            with self.subTest(method=method):
+                rows = query.predict_prices("AAPL", 21, method)
+                self.assertEqual(len(rows), 21)
+                self.assertGreater(rows[0]["date"], last)
+                self.assertTrue(all(r["date"].weekday() < 5 for r in rows))  # trading days only
+                self.assertTrue(all(r["low"] <= r["predicted"] <= r["high"] for r in rows))
+        self.assertEqual(query.predict_prices("ZZZZZ", 5), [])
+
+    def test_add_stock_data_and_overwrite(self):
+        day = date(2018, 2, 8)
+        self.assertFalse(query.stock_day_exists("ZZTST", day))
+        query.add_stock_data("ZZTST", day, 10, 11, 9, 10.5, 1000)
+        self.assertTrue(query.stock_day_exists("ZZTST", day))
+        with self.assertRaisesRegex(ValueError, "already has data"):
+            query.add_stock_data("ZZTST", day, 1, 1, 1, 1, 1)
+        query.add_stock_data("ZZTST", day, 12, 13, 11, 12.5, 2000, overwrite=True)
+        [row] = query.get_stock_history("ZZTST", day, day)
+        self.assertEqual((row["close"], row["volume"]), (12.5, 2000))
 
 
 class ProgressResult(unittest.TextTestResult):

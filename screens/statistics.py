@@ -25,6 +25,11 @@ def _strength_style(corr):
     return ""
 
 
+def _fmt(value, pattern):
+    """Format a statistic; "—" when there wasn't enough data to compute it."""
+    return "—" if value is None else pattern.format(value)
+
+
 class StatisticsScreen(AppScreen):
     """subject_type is "portfolio" or "stock_list"."""
 
@@ -96,7 +101,7 @@ class StatisticsScreen(AppScreen):
             result = query.get_statistics(
                 self.app.user["username"], self.subject_type, self.subject_id, start, end, force
             )
-        except ValueError as e:
+        except (ValueError, query.DBError) as e:
             self.app.call_from_thread(self._show_error, str(e))
             return
         self.app.call_from_thread(self._show_result, result, start, end)
@@ -123,10 +128,10 @@ class StatisticsScreen(AppScreen):
             table.add_row(
                 s["symbol"],
                 right(s["shares"]),
-                right(f"${s['mean_close']:,.2f}"),
-                right(f"${s['std_dev']:,.2f}"),
-                right(f"{s['cov']:.4f}"),
-                right(f"{s['beta']:.3f}"),
+                right(_fmt(s["mean_close"], "${:,.2f}")),
+                right(_fmt(s["std_dev"], "${:,.2f}")),
+                right(_fmt(s["cov"], "{:.4f}")),
+                right(_fmt(s["beta"], "{:.3f}")),
                 right(s["observations"]),
             )
         self._show_matrix()
@@ -150,9 +155,10 @@ class StatisticsScreen(AppScreen):
         for a in symbols:
             cells = []
             for b in symbols:
-                value = self.result[kind][(a, b)]
-                text = f"{value:+.3f}" if kind == "correlation" else f"{value:.2e}"
-                style = "dim" if a == b else _strength_style(self.result["correlation"][(a, b)])
+                value = self.result[kind].get((a, b))
+                text = _fmt(value, "{:+.3f}" if kind == "correlation" else "{:.2e}")
+                corr = self.result["correlation"].get((a, b))
+                style = "dim" if a == b or corr is None else _strength_style(corr)
                 cells.append(Text(text, style=style, justify="right"))
             matrix.add_row(Text(a, style="bold"), *cells)
         note.update(
