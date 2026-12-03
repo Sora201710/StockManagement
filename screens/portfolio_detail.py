@@ -1,4 +1,4 @@
-"""S4 — Portfolio detail: cash, holdings and market value, plus cash actions."""
+"""S4 — Portfolio detail: cash, holdings and market value, plus cash, trading, statistics and stock views."""
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal
@@ -6,6 +6,9 @@ from textual.widgets import Button, Footer, Static
 
 import query
 from components import EXTERNAL, AppScreen, CashDialog, HoldingsTable, NavBar, fmt_money
+from screens.statistics import StatisticsScreen
+from screens.stock_detail import StockDetailScreen
+from screens.transactions import TransactionsScreen
 
 
 class PortfolioDetailScreen(AppScreen):
@@ -77,15 +80,17 @@ class PortfolioDetailScreen(AppScreen):
                 )
             case "view-stock":
                 self._view_stock()
-            case "transactions" | "statistics":
-                self.notify("Not built yet", severity="warning")
+            case "transactions":
+                self.app.push_screen(TransactionsScreen(self.portfolio_id))
+            case "statistics":
+                self.app.push_screen(StatisticsScreen("portfolio", self.portfolio_id))
 
     def _view_stock(self) -> None:
         symbol = self.query_one(HoldingsTable).selected_symbol()
         if symbol is None:
             self.notify("This portfolio has no holdings", severity="warning")
         else:
-            self.notify(f"Stock detail for {symbol}: not built yet", severity="warning")
+            self.app.push_screen(StockDetailScreen(symbol))
 
     def _move_cash(self, mode, result) -> None:
         if result is None:

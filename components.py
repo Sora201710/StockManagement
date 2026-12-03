@@ -1,13 +1,18 @@
 """Reusable UI pieces shared by the screens: base screen, nav bar, tables and dialogs."""
 
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.message import Message
 from textual.screen import ModalScreen, Screen
+from textual.suggester import SuggestFromList
+from textual.validation import Function
 from textual.widgets import Button, DataTable, Input, Label, Select, Static
+from textual_plotext import PlotextPlot
 
 
 def fmt_money(value):
@@ -131,6 +136,212 @@ class HoldingsTable(DataTable):
         if self.row_count == 0:
             return None
         return self.coordinate_to_cell_key(self.cursor_coordinate).row_key.value
+
+
+def parse_money(raw):
+    """Decimal > 0 with at most 2 decimals, or raise ValueError with a user-facing message."""
+    try:
+        value = Decimal(raw.strip().replace(",", "").lstrip("$"))
+    except InvalidOperation:
+        raise ValueError("Enter a valid amount, e.g. 250.00") from None
+    if value <= 0:
+        raise ValueError("Amount must be greater than 0")
+    if value.as_tuple().exponent < -2:
+        raise ValueError("At most 2 decimal places")
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Inputs and pickers
+# ---------------------------------------------------------------------------
+
+class SymbolInput(Input):
+    """Stock symbol input with autocomplete over the known symbols. Rejects unknown symbols."""
+
+    def __init__(self, symbols, **kwargs):
+        self.symbols = {s.upper() for s in symbols}
+        super().__init__(
+            placeholder="Symbol, e.g. AAPL",
+            suggester=SuggestFromList(sorted(self.symbols), case_sensitive=False),
+            validators=[Function(lambda v: v.strip().upper() in self.symbols, "Unknown symbol")],
+            **kwargs,
+        )
+
+    @property
+    def symbol(self):
+        """The entered symbol in upper case, or None if it is not a known symbol."""
+        value = self.value.strip().upper()
+        return value if value in self.symbols else None
+
+
+PICKER_CSS = """
+{name} {
+    height: auto;
+    margin: 1 2 0 2;
+}
+{name} Button {
+    min-width: 6;
+    margin-right: 1;
+}
+{name} Input { width: 16; margin-right: 1; }
+{name} .picker-label { width: auto; height: 3; content-align: left middle; margin-right: 1; }
+"""
+
+
+class IntervalPicker(Horizontal):
+    """Preset buttons 1W / 1M / 3M / 1Y / 5Y / All plus custom Start / End dates.
+
+    Posts IntervalPicker.Changed(start, end) when a preset is chosen or a custom range is applied.
+    Presets count back from `latest` (the newest date in the data); "All" starts at `earliest`.
+    """
+
+    DEFAULT_CSS = PICKER_CSS.replace("{name}", "IntervalPicker")
+    PRESETS = {"1W": 7, "1M": 30, "3M": 91, "1Y": 365, "5Y": 1826, "All": None}
+
+    class Changed(Message):
+        def __init__(self, start, end):
+            super().__init__()
+            self.start = start
+            self.end = end
+
+    def __init__(self, latest, earliest, default="1Y", **kwargs):
+        super().__init__(**kwargs)
+        self.latest = latest
+        self.earliest = earliest
+        self.default = default
+
+    def compose(self) -> ComposeResult:
+        for label in self.PRESETS:
+            yield Button(label, name=label, classes="preset")
+        yield Static("From", classes="picker-label")
+        yield Input(placeholder="YYYY-MM-DD", id="interval-start")
+        yield Static("to", classes="picker-label")
+        yield Input(placeholder="YYYY-MM-DD", id="interval-end")
+        yield Button("Apply", id="interval-apply", variant="primary")
+
+    def on_mount(self) -> None:
+        self.select_preset(self.default)
+
+    def select_preset(self, label) -> None:
+        days = self.PRESETS[label]
+        start = self.earliest if days is None else max(self.earliest, self.latest - timedelta(days=days))
+        for b in self.query(".preset").results(Button):
+            b.variant = "primary" if b.name == label else "default"
+        self._emit(start, self.latest)
+
+    def _emit(self, start, end) -> None:
+        self.query_one("#interval-start", Input).value = start.isoformat()
+        self.query_one("#interval-end", Input).value = end.isoformat()
+        self.post_message(self.Changed(start, end))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._apply_custom()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()  # keep picker buttons away from the screen's own button handler
+        if event.button.id == "interval-apply":
+            self._apply_custom()
+        else:
+            self.select_preset(event.button.name)
+
+    def _apply_custom(self) -> None:
+        try:
+            start = date.fromisoformat(self.query_one("#interval-start", Input).value.strip())
+            end = date.fromisoformat(self.query_one("#interval-end", Input).value.strip())
+        except ValueError:
+            self.app.notify("Dates must look like 2017-02-07", severity="error")
+            return
+        if start >= end:
+            self.app.notify("Start date must be before end date", severity="error")
+            return
+        for b in self.query(".preset").results(Button):
+            b.variant = "default"
+        self._emit(start, end)
+
+
+class HorizonPicker(Horizontal):
+    """How far ahead to predict: presets 1W / 1M / 3M / 6M / 1Y or a custom number of trading days.
+
+    Posts HorizonPicker.Changed(trading_days).
+    """
+
+    DEFAULT_CSS = PICKER_CSS.replace("{name}", "HorizonPicker")
+    PRESETS = {"1W": 5, "1M": 21, "3M": 63, "6M": 126, "1Y": 252}
+    MAX_DAYS = 1260
+
+    class Changed(Message):
+        def __init__(self, trading_days):
+            super().__init__()
+            self.trading_days = trading_days
+
+    def __init__(self, default="1M", **kwargs):
+        super().__init__(**kwargs)
+        self.default = default
+
+    def compose(self) -> ComposeResult:
+        yield Static("Predict", classes="picker-label")
+        for label in self.PRESETS:
+            yield Button(label, name=label, classes="preset")
+        yield Input(placeholder="trading days", type="integer", id="horizon-days")
+        yield Button("Apply", id="horizon-apply", variant="primary")
+
+    def on_mount(self) -> None:
+        self.select_preset(self.default)
+
+    def select_preset(self, label) -> None:
+        for b in self.query(".preset").results(Button):
+            b.variant = "primary" if b.name == label else "default"
+        self._emit(self.PRESETS[label])
+
+    def _emit(self, days) -> None:
+        self.query_one("#horizon-days", Input).value = str(days)
+        self.post_message(self.Changed(days))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._apply_custom()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "horizon-apply":
+            self._apply_custom()
+        else:
+            self.select_preset(event.button.name)
+
+    def _apply_custom(self) -> None:
+        raw = self.query_one("#horizon-days", Input).value.strip()
+        if not raw.isdigit() or not 1 <= int(raw) <= self.MAX_DAYS:
+            self.app.notify(f"Enter between 1 and {self.MAX_DAYS} trading days", severity="error")
+            return
+        for b in self.query(".preset").results(Button):
+            b.variant = "default"
+        self._emit(int(raw))
+
+
+# ---------------------------------------------------------------------------
+# Charts
+# ---------------------------------------------------------------------------
+
+class PriceChart(PlotextPlot):
+    """Line chart of prices over dates. Each series: (label, dates, values, color)."""
+
+    def on_mount(self) -> None:
+        self.plt.date_form("Y-m-d")
+
+    def show(self, series, title="", empty_message="No data in this range") -> None:
+        plt = self.plt
+        plt.clear_data()
+        plt.title(title)
+        if not any(dates for _, dates, _, _ in series):
+            plt.title(empty_message)
+        for label, dates, values, color in series:
+            if dates:
+                plt.plot(
+                    [d.isoformat() for d in dates], [float(v) for v in values],
+                    label=label, color=color, marker="braille",
+                )
+        self.refresh()
 
 
 # ---------------------------------------------------------------------------
@@ -263,17 +474,12 @@ class CashDialog(Dialog):
 
     def _submit(self) -> None:
         error = self.query_one(".dialog-error", Static)
-        raw = self.query_one("#amount", Input).value.strip().replace(",", "").lstrip("$")
         try:
-            amount = Decimal(raw)
-        except InvalidOperation:
-            error.update("Enter a valid amount, e.g. 250.00")
+            amount = parse_money(self.query_one("#amount", Input).value)
+        except ValueError as e:
+            error.update(str(e))
             return
-        if amount <= 0:
-            error.update("Amount must be greater than 0")
-        elif amount.as_tuple().exponent < -2:
-            error.update("At most 2 decimal places")
-        elif self.mode != "deposit" and amount > self.available_cash:
+        if self.mode != "deposit" and amount > self.available_cash:
             error.update(f"Insufficient cash: have {fmt_money(self.available_cash)}")
         else:
             other = self.query_one("#other", Select).value

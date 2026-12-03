@@ -1,3 +1,4 @@
 textual
 textual-dev
 psycopg[binary]
+textual-plotext
