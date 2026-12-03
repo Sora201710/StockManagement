@@ -6,6 +6,7 @@ from textual.widgets import Button, DataTable, Footer, Static
 
 import query
 from components import AppScreen, ConfirmDialog, NavBar, right, visibility_badge
+from screens.reviews import ReviewsScreen
 from screens.stock_list_detail import StockListDetailScreen
 
 
@@ -29,6 +30,7 @@ class FriendDetailScreen(AppScreen):
         yield DataTable(id="their-lists", cursor_type="row", zebra_stripes=True)
         with Horizontal(classes="friend-actions"):
             yield Button("Open", id="open-theirs", variant="primary")
+            yield Button("Review", id="review-theirs")
         yield Static(f"Lists you've shared with {self.friend}", classes="friend-heading")
         yield DataTable(id="my-lists", cursor_type="row", zebra_stripes=True)
         with Horizontal(id="my-actions", classes="friend-actions"):
@@ -75,13 +77,15 @@ class FriendDetailScreen(AppScreen):
         self.app.push_screen(StockListDetailScreen(int(event.row_key.value)))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        table_id = "#their-lists" if event.button.id == "open-theirs" else "#my-lists"
+        table_id = "#their-lists" if event.button.id in ("open-theirs", "review-theirs") else "#my-lists"
         selected = self._selected(table_id)
         if selected is None:
             self.notify("No list selected", severity="warning")
             return
         holding_id, name = selected
-        if event.button.id == "unshare":
+        if event.button.id == "review-theirs":
+            self.app.push_screen(ReviewsScreen(holding_id))
+        elif event.button.id == "unshare":
             self.app.push_screen(
                 ConfirmDialog(f'Stop sharing "{name}" with {self.friend}?'),
                 lambda ok: ok and self._unshare(holding_id, name),

@@ -1079,6 +1079,196 @@ class TestStockListQueries(SocialTestCase):
             query.get_statistics(self.C, "stock_list", self.list_id, start, end)
 
 
+class TestStockListsPage(SocialTestCase):
+    """S9 Stock Lists: every accessible list, with filters and search."""
+
+    def setUp(self):
+        super().setUp()
+        self.befriend(self.A, self.B)
+        self.mine = query.create_stock_list(self.A, "My Tech")
+        self.shared = query.create_stock_list(self.B, "Bob Shares")
+        self.public = query.create_stock_list(self.C, "Carol Public")
+        self.hidden = query.create_stock_list(self.C, "Carol Private")
+        query.share_stock_list(self.B, self.shared, self.A)
+        query.set_stock_list_public(self.C, self.public, True)
+
+    def lists(self, user=None, **kwargs):
+        return query.get_stock_lists(user or self.A, **kwargs)
+
+    def names(self, rows):
+        return [r["name"] for r in rows]
+
+    def test_new_user_sees_only_public_lists(self):
+        self.conn.execute("INSERT INTO users (username, password) VALUES ('zz_test_new', 'x')")
+        self.assertEqual(self.names(query.get_stock_lists("zz_test_new")), ["Carol Public"])
+
+    def test_all_accessible_lists(self):
+        rows = {r["name"]: r for r in self.lists()}
+        self.assertEqual(sorted(rows), ["Bob Shares", "Carol Public", "My Tech"])  # not Carol Private
+        self.assertEqual({n: (r["owner"], r["is_owner"], r["visibility"]) for n, r in rows.items()}, {
+            "Bob Shares": (self.B, False, "SHARED"),
+            "Carol Public": (self.C, False, "PUBLIC"),
+            "My Tech": (self.A, True, "PRIVATE"),
+        })
+
+    def test_filters(self):
+        self.assertEqual(self.names(self.lists(show="mine")), ["My Tech"])
+        self.assertEqual(self.names(self.lists(show="shared")), ["Bob Shares"])
+        self.assertEqual(self.names(self.lists(show="public")), ["Carol Public"])
+        query.set_stock_list_public(self.A, self.mine, True)  # my public list counts as both
+        self.assertEqual(self.names(self.lists(show="public")), ["Carol Public", "My Tech"])
+        self.assertEqual(self.names(self.lists(show="mine")), ["My Tech"])
+        with self.assertRaises(ValueError):
+            self.lists(show="everything")
+
+    def test_shared_and_public_list_shows_once_under_public(self):
+        query.set_stock_list_public(self.B, self.shared, True)
+        self.assertEqual(self.names(self.lists()).count("Bob Shares"), 1)
+        self.assertEqual(self.names(self.lists(show="shared")), [])
+        self.assertIn("Bob Shares", self.names(self.lists(show="public")))
+
+    def test_search(self):
+        self.assertEqual(self.names(self.lists(search="carol")), ["Carol Public"])
+        self.assertEqual(self.names(self.lists(search=" TECH ")), ["My Tech"])
+        self.assertEqual(self.lists(search="%"), [])  # wildcards are literal
+        self.assertEqual(self.lists(search="_"), [])
+        query.create_stock_list(self.A, "50% off_sale")
+        self.assertEqual(self.names(self.lists(search="0% off_")), ["50% off_sale"])
+
+    def test_counts_and_market_value(self):
+        query.set_stock_list_item(self.A, self.mine, "AAPL", 2)
+        query.set_stock_list_item(self.A, self.mine, "MSFT", 3)
+        expected = sum(Decimal(f"{query.get_latest_price(s)['close']:.2f}") * n
+                       for s, n in (("AAPL", 2), ("MSFT", 3)))
+        [row] = self.lists(show="mine")
+        self.assertEqual((row["stock_count"], row["market_value"]), (2, expected))
+        self.assertEqual(query.get_stock_list(self.A, self.mine)["market_value"], expected)
+
+    def test_review_count_follows_visibility(self):
+        query.save_review(self.A, self.shared, "From Alice")
+        self.conn.execute("INSERT INTO reviews (author, holding_id, content) VALUES (%s, %s, 'From Bob')",
+                          (self.B, self.shared))
+        counts = {r["name"]: r["review_count"] for r in self.lists()}
+        self.assertEqual(counts["Bob Shares"], 1)  # A (a viewer) sees only their own
+        owner_counts = {r["name"]: r["review_count"] for r in self.lists(self.B)}
+        self.assertEqual(owner_counts["Bob Shares"], 2)  # the creator sees all
+        query.set_stock_list_public(self.B, self.shared, True)
+        self.assertEqual({r["name"]: r["review_count"] for r in self.lists()}["Bob Shares"], 2)
+
+    def test_deleted_list_disappears(self):
+        query.delete_stock_list(self.A, self.mine)
+        self.assertNotIn("My Tech", self.names(self.lists()))
+
+    def test_unshared_list_disappears(self):
+        query.unshare_stock_list(self.B, self.shared, self.A)
+        self.assertNotIn("Bob Shares", self.names(self.lists()))
+
+
+class TestReviewQueries(SocialTestCase):
+    """S11 Reviews: writing, editing, deleting and who can see what."""
+
+    def setUp(self):
+        super().setUp()
+        self.befriend(self.A, self.B)
+        self.befriend(self.A, self.C)
+        self.list_id = query.create_stock_list(self.A, "Reviewed")
+        query.share_stock_list(self.A, self.list_id, self.B)
+        query.share_stock_list(self.A, self.list_id, self.C)
+
+    def authors(self, user):
+        return sorted(r["author"] for r in query.get_reviews(user, self.list_id))
+
+    def test_write_then_edit(self):
+        query.save_review(self.B, self.list_id, "  Solid picks  ")
+        mine = query.get_my_review(self.B, self.list_id)
+        self.assertEqual((mine["content"], mine["updated_at"]), ("Solid picks", None))
+        query.save_review(self.B, self.list_id, "Changed my mind")
+        mine = query.get_my_review(self.B, self.list_id)
+        self.assertEqual(mine["content"], "Changed my mind")
+        self.assertIsNotNone(mine["updated_at"])
+        n = self.conn.execute("SELECT COUNT(*) AS n FROM reviews WHERE holding_id = %s",
+                              (self.list_id,)).fetchone()["n"]
+        self.assertEqual(n, 1)  # one review per user per list
+
+    def test_no_review_yet(self):
+        self.assertIsNone(query.get_my_review(self.B, self.list_id))
+        self.assertEqual(query.get_reviews(self.B, self.list_id), [])
+
+    def test_length_rules(self):
+        for content in ("", "   ", "x" * 4001, None):
+            with self.subTest(length=len(content or "")):
+                with self.assertRaises(ValueError):
+                    query.save_review(self.B, self.list_id, content)
+        query.save_review(self.B, self.list_id, "x" * 4000)  # the limit itself is fine
+
+    def test_creator_can_review_own_list(self):
+        query.save_review(self.A, self.list_id, "My own list")
+        self.assertEqual(self.authors(self.A), [self.A])
+
+    def test_review_needs_access(self):
+        private = query.create_stock_list(self.B, "Bob only")
+        with self.assertRaisesRegex(ValueError, "do not have access"):
+            query.save_review(self.A, private, "Let me in")
+        with self.assertRaisesRegex(ValueError, "do not have access"):
+            query.get_reviews(self.A, private)
+
+    def test_shared_list_viewers_see_only_their_own(self):
+        query.save_review(self.B, self.list_id, "From Bob")
+        query.save_review(self.C, self.list_id, "From Carol")
+        self.assertEqual(self.authors(self.A), [self.B, self.C])  # the creator sees all
+        self.assertEqual(self.authors(self.B), [self.B])
+        self.assertEqual(self.authors(self.C), [self.C])
+
+    def test_public_list_everyone_sees_all(self):
+        query.save_review(self.B, self.list_id, "From Bob")
+        query.save_review(self.C, self.list_id, "From Carol")
+        query.set_stock_list_public(self.A, self.list_id, True)
+        self.assertEqual(self.authors(self.B), [self.B, self.C])
+        self.conn.execute("INSERT INTO users (username, password) VALUES ('zz_test_stranger', 'x')")
+        self.assertEqual(self.authors("zz_test_stranger"), [self.B, self.C])
+
+    def test_losing_access_hides_reviews(self):
+        query.save_review(self.B, self.list_id, "From Bob")
+        query.unshare_stock_list(self.A, self.list_id, self.B)
+        with self.assertRaisesRegex(ValueError, "do not have access"):
+            query.get_reviews(self.B, self.list_id)
+        self.assertEqual(self.authors(self.A), [self.B])  # the review stays, the creator still sees it
+
+    def test_who_can_delete(self):
+        query.save_review(self.B, self.list_id, "From Bob")
+        query.save_review(self.C, self.list_id, "From Carol")
+        flags = {r["author"]: r["can_delete"] for r in query.get_reviews(self.A, self.list_id)}
+        self.assertEqual(flags, {self.B: True, self.C: True})  # the creator can delete any
+        [own] = query.get_reviews(self.B, self.list_id)
+        self.assertTrue(own["can_delete"])
+        carol = query.get_my_review(self.C, self.list_id)["review_id"]
+        with self.assertRaisesRegex(ValueError, "can't delete"):
+            query.delete_review(self.B, carol)  # another viewer
+        query.delete_review(self.A, carol)  # the creator
+        query.delete_review(self.B, own["review_id"])  # the author
+        self.assertEqual(query.get_reviews(self.A, self.list_id), [])
+        with self.assertRaisesRegex(ValueError, "not found"):
+            query.delete_review(self.A, carol)
+
+    def test_review_count_on_list(self):
+        query.save_review(self.B, self.list_id, "From Bob")
+        query.save_review(self.C, self.list_id, "From Carol")
+        self.assertEqual(query.get_stock_list(self.A, self.list_id)["review_count"], 2)
+        self.assertEqual(query.get_stock_list(self.B, self.list_id)["review_count"], 1)
+
+    def test_my_review_flag_on_friend_detail(self):
+        query.save_review(self.B, self.list_id, "From Bob")
+        [row] = query.get_friend_lists(self.B, self.A)
+        self.assertTrue(row["my_review"])
+
+    def test_deleting_list_deletes_reviews(self):
+        query.save_review(self.B, self.list_id, "From Bob")
+        query.delete_stock_list(self.A, self.list_id)
+        n = self.conn.execute("SELECT COUNT(*) AS n FROM reviews WHERE holding_id = %s",
+                              (self.list_id,)).fetchone()["n"]
+        self.assertEqual(n, 0)
+
+
 class ProgressResult(unittest.TextTestResult):
     """Shows "Tests completed: n/total" on one updating line instead of a row of dots."""
 

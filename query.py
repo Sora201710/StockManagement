@@ -985,6 +985,15 @@ _VISIBILITY_SQL = """
 """
 
 
+# Reviews of list h that user %(u)s may see (DESIGN_DOC 7.3): all of them on a public list or for
+# the list's creator, otherwise only the user's own.
+_VISIBLE_REVIEWS_SQL = """
+    (h.is_public OR r.author = %(u)s
+     OR EXISTS (SELECT 1 FROM holding_access AS ro WHERE ro.holding_id = h.holding_id
+                AND ro.username = %(u)s AND ro.character = 'owner'))
+"""
+
+
 def _check_list_name(name):
     name = (name or "").strip()
     if not 1 <= len(name) <= 50:
@@ -1074,11 +1083,17 @@ def get_stock_list(username, holding_id):
                WHERE holding_id = %s AND character = 'viewer' ORDER BY lower(username)""",
             (holding_id,),
         )]
+    review_count = conn.execute(
+        f"""SELECT COUNT(*) AS n FROM reviews AS r JOIN holdings AS h ON h.holding_id = r.holding_id
+            WHERE r.holding_id = %(id)s AND {_VISIBLE_REVIEWS_SQL}""",
+        {"u": username, "id": holding_id},
+    ).fetchone()["n"]
     return {
         **info,
         "stock_count": len(items),
         "market_value": sum((i["market_value"] or 0 for i in items), Decimal("0")),
         "shared_with": shared_with,
+        "review_count": review_count,  # the reviews this user can see (all of them for the creator)
     }
 
 
@@ -1216,3 +1231,133 @@ def get_lists_shared_with(username, friend):
               AND v.username = %(friend)s AND v.character = 'viewer')"""),
         {"owner": username, "viewer": username, "friend": friend},
     ).fetchall()
+
+
+# -- S9 Stock Lists ---------------------------------------------------------------
+
+STOCK_LIST_FILTERS = {"all": "All", "mine": "Mine", "shared": "Shared with me", "public": "Public"}
+
+_STOCK_LIST_FILTER_SQL = {
+    "all": "TRUE",
+    "mine": "o.username = %(u)s",
+    "shared": "NOT h.is_public AND me.character = 'viewer'",
+    "public": "h.is_public",
+}
+
+
+@_db
+def get_stock_lists(username, show="all", search=""):
+    """Every stock list the user can access: their own, shared with them, and public ones.
+
+    show: "all" | "mine" | "shared" (shared with me, not public) | "public".
+    search: part of the name, any case. Each row: holding_id, name, owner, is_owner, visibility,
+    stock_count, market_value, review_count (only the reviews this user can see).
+    """
+    if show not in _STOCK_LIST_FILTER_SQL:
+        raise ValueError(f"Unknown filter {show}")
+    pattern = "%" + (search or "").strip().replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_") + "%"
+    return get_connection().execute(
+        f"""
+        SELECT h.holding_id, h.name, o.username AS owner, o.username = %(u)s AS is_owner,
+               {_VISIBILITY_SQL} AS visibility,
+               (SELECT COUNT(*) FROM holding_stocks AS hs WHERE hs.holding_id = h.holding_id) AS stock_count,
+               (SELECT COALESCE(SUM(hs.shares * ROUND(lc.close::numeric, 2)), 0)
+                FROM holding_stocks AS hs
+                LEFT JOIN LATERAL (SELECT s.close FROM stocks AS s WHERE s.symbol = hs.symbol
+                                   ORDER BY s.timestamp DESC LIMIT 1) AS lc ON TRUE
+                WHERE hs.holding_id = h.holding_id) AS market_value,
+               (SELECT COUNT(*) FROM reviews AS r
+                WHERE r.holding_id = h.holding_id AND {_VISIBLE_REVIEWS_SQL}) AS review_count
+        FROM holdings AS h
+        JOIN holding_access AS o ON o.holding_id = h.holding_id AND o.character = 'owner'
+        LEFT JOIN holding_access AS me ON me.holding_id = h.holding_id AND me.username = %(u)s
+        WHERE (h.is_public OR me.character IN ('owner', 'viewer'))
+          AND {_STOCK_LIST_FILTER_SQL[show]}
+          AND h.name ILIKE %(pattern)s
+        ORDER BY lower(h.name), lower(o.username)
+        """,
+        {"u": username, "pattern": pattern},
+    ).fetchall()
+
+
+# ===========================================================================
+# Reviews: S11  (rules: DESIGN_DOC 7.3)
+#
+# One review per user per list, 1–4000 characters. Anyone who can access a list may review
+# it (its creator included). Who sees which reviews: see _VISIBLE_REVIEWS_SQL.
+# ===========================================================================
+
+MAX_REVIEW = 4000
+
+
+@_db
+def get_reviews(username, holding_id):
+    """The reviews of a list the user may see, newest first.
+
+    Each row: review_id, author, content, created_at, updated_at (None if never edited),
+    can_delete (the user wrote it or created the list).
+    """
+    conn = get_connection()
+    info = _list_access(conn, username, holding_id)
+    return conn.execute(
+        f"""SELECT r.review_id, r.author, r.content, r.created_at, r.updated_at,
+                   (r.author = %(u)s OR %(owner)s) AS can_delete
+            FROM reviews AS r JOIN holdings AS h ON h.holding_id = r.holding_id
+            WHERE r.holding_id = %(id)s AND {_VISIBLE_REVIEWS_SQL}
+            ORDER BY COALESCE(r.updated_at, r.created_at) DESC, r.review_id DESC""",
+        {"u": username, "id": holding_id, "owner": info["is_owner"]},
+    ).fetchall()
+
+
+@_db
+def get_my_review(username, holding_id):
+    """The user's own review of a list, or None."""
+    conn = get_connection()
+    _list_access(conn, username, holding_id)
+    return conn.execute(
+        """SELECT review_id, author, content, created_at, updated_at FROM reviews
+           WHERE author = %s AND holding_id = %s""",
+        (username, holding_id),
+    ).fetchone()
+
+
+@_db
+def save_review(username, holding_id, content):
+    """Write the user's review of a list, or replace the text of the one they already wrote."""
+    content = (content or "").strip()
+    if not content:
+        raise ValueError("Review cannot be empty")
+    if len(content) > MAX_REVIEW:
+        raise ValueError(f"Review must be at most {MAX_REVIEW} characters")
+    conn = get_connection()
+    with conn.transaction():
+        _list_access(conn, username, holding_id)
+        conn.execute(
+            """INSERT INTO reviews (author, holding_id, content, created_at)
+               VALUES (%s, %s, %s, LOCALTIMESTAMP)
+               ON CONFLICT (author, holding_id)
+               DO UPDATE SET content = EXCLUDED.content, updated_at = LOCALTIMESTAMP""",
+            (username, holding_id, content),
+        )
+
+
+@_db
+def delete_review(username, review_id):
+    """Delete a review: allowed for its author and for the list's creator."""
+    conn = get_connection()
+    with conn.transaction():
+        row = conn.execute("SELECT author, holding_id FROM reviews WHERE review_id = %s",
+                           (review_id,)).fetchone()
+        if row is None:
+            raise ValueError("Review not found")
+        cur = conn.execute(
+            """DELETE FROM reviews AS r
+               WHERE r.review_id = %(id)s
+                 AND (r.author = %(u)s OR EXISTS (
+                      SELECT 1 FROM holding_access AS o WHERE o.holding_id = r.holding_id
+                        AND o.username = %(u)s AND o.character = 'owner'))""",
+            {"id": review_id, "u": username},
+        )
+        if cur.rowcount == 0:
+            raise ValueError("You can't delete this review")
+

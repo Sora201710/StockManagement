@@ -9,6 +9,7 @@ import query
 from components import AppScreen, NavBar, fmt_money
 from screens.friends import FriendsScreen
 from screens.portfolios import PortfoliosScreen
+from screens.stock_lists import StockListsScreen
 from screens.stocks import StockBrowserScreen
 
 
@@ -78,4 +79,4 @@ class HomeScreen(AppScreen):
             case "friends":
                 self.app.push_screen(FriendsScreen())
             case "lists":
-                self.notify("Not built yet", severity="warning")
+                self.app.push_screen(StockListsScreen())

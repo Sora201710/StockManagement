@@ -12,10 +12,10 @@ from textual.message import Message
 from textual.screen import ModalScreen, Screen
 from textual.suggester import SuggestFromList
 from textual.validation import Function
-from textual.widgets import Button, DataTable, Input, Label, Select, SelectionList, Static
+from textual.widgets import Button, DataTable, Input, Label, Select, SelectionList, Static, TextArea
 from textual_plotext import PlotextPlot
 
-from query import DBError
+from query import MAX_REVIEW, DBError
 
 
 def fmt_money(value):
@@ -916,4 +916,56 @@ class ShareListDialog(Dialog):
                 self.dismiss(value)
         else:
             self.dismiss(set(self.query_one("#friends", SelectionList).selected))
+
+
+class ReviewEditor(Dialog):
+    """M6: write or edit a review, with a live character counter. Dismisses with the text or None."""
+
+    DEFAULT_CSS = """
+    ReviewEditor > Vertical { width: 80; }
+    ReviewEditor TextArea { height: 12; }
+    ReviewEditor #review-count { height: auto; text-align: right; color: $text-muted; }
+    ReviewEditor #review-count.over { color: $error; text-style: bold; }
+    """
+
+    def __init__(self, title, initial=""):
+        super().__init__()
+        self.title_text = title
+        self.initial = initial
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(self.title_text, classes="dialog-title")
+            yield TextArea(self.initial, id="review-text", soft_wrap=True)
+            yield Static("", id="review-count")
+            yield Static("", classes="dialog-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Save", id="ok", variant="primary")
+
+    def on_mount(self) -> None:
+        self._update_count()
+        self.query_one(TextArea).focus()
+
+    def on_text_area_changed(self) -> None:
+        self._update_count()
+
+    def _update_count(self) -> None:
+        n = len(self.query_one(TextArea).text.strip())
+        counter = self.query_one("#review-count", Static)
+        counter.update(f"{n} / {MAX_REVIEW}")
+        counter.set_class(n > MAX_REVIEW, "over")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id != "ok":
+            self.dismiss(None)
+            return
+        text = self.query_one(TextArea).text.strip()
+        error = self.query_one(".dialog-error", Static)
+        if not text:
+            error.update("Review cannot be empty")
+        elif len(text) > MAX_REVIEW:
+            error.update(f"Review must be at most {MAX_REVIEW} characters")
+        else:
+            self.dismiss(text)
 

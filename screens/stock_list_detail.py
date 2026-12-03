@@ -9,6 +9,7 @@ from components import (
     AppScreen, ConfirmDialog, HoldingsTable, NameDialog, NavBar, ShareListDialog, StockListItemDialog,
     fmt_money, visibility_badge,
 )
+from screens.reviews import ReviewsScreen
 from screens.statistics import StatisticsScreen
 from screens.stock_detail import StockDetailScreen
 
@@ -44,6 +45,7 @@ class StockListDetailScreen(AppScreen):
             yield Switch(id="public")
         with Horizontal(id="list-common", classes="list-actions"):
             yield Button("Statistics", id="statistics")
+            yield Button("Reviews", id="reviews")
             yield Button("View Stock", id="view-stock")
         yield Footer()
 
@@ -65,7 +67,8 @@ class StockListDetailScreen(AppScreen):
         badge = visibility_badge(info["visibility"]).markup
         lines = [
             f"[b]{info['name']}[/b] by {info['owner']}  {badge}",
-            f"{info['stock_count']} stocks    [b]Market value:[/b] {fmt_money(info['market_value'])}",
+            f"{info['stock_count']} stocks    [b]Market value:[/b] {fmt_money(info['market_value'])}"
+            f"    {info['review_count']} review(s)",
         ]
         if info["is_owner"]:
             shared = ", ".join(info["shared_with"]) or "nobody"
@@ -130,11 +133,14 @@ class StockListDetailScreen(AppScreen):
                 self.app.push_screen(NameDialog("Rename stock list", self.info["name"]), self._rename)
             case "delete":
                 self.app.push_screen(
-                    ConfirmDialog(f'Delete "{self.info["name"]}"? Its shares and reviews are deleted too.'),
+                    ConfirmDialog(f'Delete "{self.info["name"]}"? This also deletes '
+                                  f'{self.info["review_count"]} review(s) and all shares.'),
                     self._delete,
                 )
             case "statistics":
                 self.app.push_screen(StatisticsScreen("stock_list", self.holding_id))
+            case "reviews":
+                self.app.push_screen(ReviewsScreen(self.holding_id))
             case "view-stock":
                 self._view_stock()
 
