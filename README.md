@@ -68,6 +68,8 @@ alias gcoff='gcloud compute instances stop instance-20261109-212649 --zone us-ce
 alias gcvms='gcloud compute instances list --project project-ebd2979a-80d8-4242-978'
 
 alias gcdb='gcloud compute ssh --zone us-central1-c "postgres@instance-20261109-212649" -- -L 5433:localhost:5432 -N'
+
+alias tconsole='textual console -x EVENT -x DEBUG -x INFO -x SYSTEM -x LOGGING -x WORKER'
 ```
 
 Then
