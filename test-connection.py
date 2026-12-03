@@ -1,7 +1,8 @@
 """Database connection and schema tests.
 
 Run with the tunnel open (gcon, then gcdb in another shell):
-    python test-connection.py        # add -v for one line per test
+    python test-connection.py                         # every test; add -v for one line per test
+    python test-connection.py TestFriendQueries ...   # only the named test classes
 
 Every test that writes data does it inside a transaction that is rolled back,
 so running the tests never changes what is stored in the database.
@@ -767,6 +768,315 @@ class TestStockQueries(QueryTestCase):
         query.add_stock_data("ZZTST", day, 12, 13, 11, 12.5, 2000, overwrite=True)
         [row] = query.get_stock_history("ZZTST", day, day)
         self.assertEqual((row["close"], row["volume"]), (12.5, 2000))
+
+
+class SocialTestCase(QueryTestCase):
+    """Three users (A, B, C) for friend and stock list tests.
+
+    They are inserted directly, with a placeholder password, because hashing real
+    passwords would make every test slow; the auth tests cover register_user.
+    """
+
+    A, B, C = "zz_test_alice", "zz_test_bob", "zz_test_carol"
+
+    def setUp(self):
+        super().setUp()
+        for name in (self.A, self.B, self.C):
+            self.conn.execute("INSERT INTO users (username, password) VALUES (%s, 'x')", (name,))
+
+    def befriend(self, a, b):
+        query.send_friend_request(a, b)
+        query.accept_friend_request(b, a)
+
+    def age_requests(self, minutes):
+        """Pretend every request between the test users changed `minutes` ago."""
+        self.conn.execute(
+            "UPDATE friend_requests SET timestamp = timestamp - make_interval(mins => %s) "
+            "WHERE sender IN (%s, %s, %s)",
+            (minutes, self.A, self.B, self.C),
+        )
+
+    def names(self, rows):
+        return [r["username"] for r in rows]
+
+
+class TestFriendQueries(SocialTestCase):
+    """S12 Friends: requests, accepting, rejecting, removing and the 5-minute cooldown."""
+
+    def test_new_user_has_no_friends_or_requests(self):
+        self.assertEqual(query.get_friends(self.A), [])
+        self.assertEqual(query.get_incoming_requests(self.A), [])
+        self.assertEqual(query.get_outgoing_requests(self.A), [])
+
+    def test_send_request_shows_on_both_sides(self):
+        self.assertEqual(query.send_friend_request(self.A, self.B.upper()), self.B)  # any case
+        self.assertEqual(self.names(query.get_outgoing_requests(self.A)), [self.B])
+        self.assertEqual(self.names(query.get_incoming_requests(self.B)), [self.A])
+        self.assertEqual(query.get_incoming_requests(self.A), [])
+        self.assertEqual(query.get_home_summary(self.B)["pending_requests"], 1)
+
+    def test_send_request_rules(self):
+        cases = [("zz_nobody_here", "User not found"), (self.A, "yourself"), ("", "User not found")]
+        for other, message in cases:
+            with self.subTest(other=other):
+                with self.assertRaisesRegex(ValueError, message):
+                    query.send_friend_request(self.A, other)
+
+    def test_duplicate_and_reverse_requests_rejected(self):
+        query.send_friend_request(self.A, self.B)
+        with self.assertRaisesRegex(ValueError, "already sent"):
+            query.send_friend_request(self.A, self.B)
+        with self.assertRaisesRegex(ValueError, "Incoming tab"):  # B must accept, not send back
+            query.send_friend_request(self.B, self.A)
+
+    def test_accept_makes_friendship_mutual(self):
+        self.befriend(self.A, self.B)
+        self.assertEqual(self.names(query.get_friends(self.A)), [self.B])
+        self.assertEqual(self.names(query.get_friends(self.B)), [self.A])
+        self.assertEqual(query.get_incoming_requests(self.B), [])
+        self.assertEqual(query.get_outgoing_requests(self.A), [])
+        for a, b in ((self.A, self.B), (self.B, self.A)):
+            with self.assertRaisesRegex(ValueError, "already friends"):
+                query.send_friend_request(a, b)
+
+    def test_only_the_receiver_can_answer(self):
+        query.send_friend_request(self.A, self.B)
+        with self.assertRaisesRegex(ValueError, "No pending request"):
+            query.accept_friend_request(self.A, self.B)  # A sent it, so A can't accept it
+        with self.assertRaisesRegex(ValueError, "No pending request"):
+            query.reject_friend_request(self.C, self.A)
+
+    def test_reject_starts_cooldown_for_sender_only(self):
+        query.send_friend_request(self.A, self.B)
+        query.reject_friend_request(self.B, self.A)
+        self.assertEqual(query.get_incoming_requests(self.B), [])
+        self.assertEqual(query.get_friends(self.A), [])
+        with self.assertRaisesRegex(ValueError, r"in [45]:\d\d"):
+            query.send_friend_request(self.A, self.B)
+        query.send_friend_request(self.B, self.A)  # B (who rejected) doesn't wait
+        self.assertEqual(self.names(query.get_incoming_requests(self.A)), [self.B])
+
+    def test_can_ask_again_after_cooldown(self):
+        query.send_friend_request(self.A, self.B)
+        query.reject_friend_request(self.B, self.A)
+        self.age_requests(4)
+        with self.assertRaisesRegex(ValueError, r"in 1:00|in 0:\d\d"):
+            query.send_friend_request(self.A, self.B)
+        self.age_requests(2)
+        query.send_friend_request(self.A, self.B)
+        self.assertEqual(self.names(query.get_incoming_requests(self.B)), [self.A])
+
+    def test_cancel_request(self):
+        query.send_friend_request(self.A, self.B)
+        query.cancel_friend_request(self.A, self.B)
+        self.assertEqual(query.get_incoming_requests(self.B), [])
+        query.send_friend_request(self.A, self.B)  # no cooldown after cancelling
+        with self.assertRaisesRegex(ValueError, "No pending request"):
+            query.cancel_friend_request(self.B, self.A)  # only the sender can cancel
+
+    def test_remove_friend_starts_cooldown_for_both(self):
+        self.befriend(self.A, self.B)
+        query.remove_friend(self.B, self.A)  # either side can remove
+        self.assertEqual(query.get_friends(self.A), [])
+        self.assertEqual(query.get_friends(self.B), [])
+        for a, b in ((self.A, self.B), (self.B, self.A)):
+            with self.assertRaisesRegex(ValueError, "You can send a new request"):
+                query.send_friend_request(a, b)
+        self.age_requests(6)
+        query.send_friend_request(self.B, self.A)
+        query.accept_friend_request(self.A, self.B)
+        self.assertEqual(self.names(query.get_friends(self.A)), [self.B])
+
+    def test_remove_requires_friendship(self):
+        query.send_friend_request(self.A, self.B)
+        with self.assertRaisesRegex(ValueError, "not your friend"):
+            query.remove_friend(self.A, self.B)  # only a pending request, not friends yet
+
+    def test_friends_are_private_to_each_user(self):
+        self.befriend(self.A, self.B)
+        query.send_friend_request(self.C, self.A)
+        self.assertEqual(query.get_friends(self.C), [])
+        self.assertEqual(query.get_incoming_requests(self.B), [])
+        self.assertEqual(self.names(query.get_incoming_requests(self.A)), [self.C])
+
+
+class TestStockListQueries(SocialTestCase):
+    """S10 Stock List Detail and S13 Friend Detail: access, editing and sharing."""
+
+    def setUp(self):
+        super().setUp()
+        self.befriend(self.A, self.B)
+        self.list_id = query.create_stock_list(self.A, "Tech")
+
+    def items(self, user=None):
+        return {i["symbol"]: i["shares"] for i in query.get_stock_list_items(user or self.A, self.list_id)}
+
+    def test_new_list_is_private_and_empty(self):
+        lst = query.get_stock_list(self.A, self.list_id)
+        self.assertEqual((lst["name"], lst["owner"], lst["is_owner"], lst["visibility"]),
+                         ("Tech", self.A, True, "PRIVATE"))
+        self.assertEqual((lst["stock_count"], lst["market_value"], lst["shared_with"]), (0, 0, []))
+        self.assertEqual(query.get_home_summary(self.A)["stock_list_count"], 1)
+        self.assertEqual([l["name"] for l in query.get_my_stock_lists(self.A)], ["Tech"])
+
+    def test_list_names(self):
+        for name in ("Tech", "tech", "", "x" * 51):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    query.create_stock_list(self.A, name)
+        query.create_stock_list(self.B, "Tech")  # other users may reuse a name
+        query.rename_stock_list(self.A, self.list_id, "Big Tech")
+        self.assertEqual(query.get_stock_list(self.A, self.list_id)["name"], "Big Tech")
+
+    def test_private_list_is_hidden_from_others(self):
+        self.assertIsNone(query.get_stock_list(self.B, self.list_id))
+        with self.assertRaisesRegex(ValueError, "do not have access"):
+            query.get_stock_list_items(self.B, self.list_id)
+
+    def test_portfolio_holding_is_not_a_list(self):
+        query.register_user("zz_test_holder", "holder-pass-1")
+        pid = query.get_portfolios("zz_test_holder")[0]["portfolio_id"]
+        holding = self.conn.execute(
+            "SELECT holding_id FROM holding_access WHERE portfolio_id = %s", (pid,)
+        ).fetchone()["holding_id"]
+        self.assertIsNone(query.get_stock_list("zz_test_holder", holding))
+
+    def test_add_edit_and_remove_items(self):
+        query.set_stock_list_item(self.A, self.list_id, "AAPL", 10)
+        query.set_stock_list_item(self.A, self.list_id, "MSFT", 5)
+        query.set_stock_list_item(self.A, self.list_id, "AAPL", 3, add=True)
+        self.assertEqual(self.items(), {"AAPL": 13, "MSFT": 5})
+        query.set_stock_list_item(self.A, self.list_id, "AAPL", 2)  # replace
+        query.remove_stock_list_item(self.A, self.list_id, "MSFT")
+        self.assertEqual(self.items(), {"AAPL": 2})
+        with self.assertRaisesRegex(ValueError, "not in this list"):
+            query.remove_stock_list_item(self.A, self.list_id, "MSFT")
+
+    def test_item_rules(self):
+        with self.assertRaisesRegex(ValueError, "Unknown stock"):
+            query.set_stock_list_item(self.A, self.list_id, "ZZZZZ", 1)
+        for shares in (0, -1, 2.5):
+            with self.subTest(shares=shares):
+                with self.assertRaises(ValueError):
+                    query.set_stock_list_item(self.A, self.list_id, "AAPL", shares)
+
+    def test_market_value_uses_latest_close(self):
+        query.set_stock_list_item(self.A, self.list_id, "AAPL", 4)
+        close = Decimal(f"{query.get_latest_price('AAPL')['close']:.2f}")
+        lst = query.get_stock_list(self.A, self.list_id)
+        self.assertEqual((lst["stock_count"], lst["market_value"]), (1, close * 4))
+
+    def test_share_with_friend(self):
+        query.set_stock_list_item(self.A, self.list_id, "AAPL", 10)
+        query.share_stock_list(self.A, self.list_id, self.B)
+        owner_view = query.get_stock_list(self.A, self.list_id)
+        self.assertEqual((owner_view["visibility"], owner_view["shared_with"]), ("SHARED", [self.B]))
+        viewer_view = query.get_stock_list(self.B, self.list_id)
+        self.assertEqual((viewer_view["visibility"], viewer_view["is_owner"], viewer_view["shared_with"]),
+                         ("SHARED", False, []))  # viewers don't see who else it's shared with
+        self.assertEqual(self.items(self.B), {"AAPL": 10})
+        with self.assertRaisesRegex(ValueError, "Already shared"):
+            query.share_stock_list(self.A, self.list_id, self.B)
+
+    def test_share_only_with_friends(self):
+        with self.assertRaisesRegex(ValueError, "not your friend"):
+            query.share_stock_list(self.A, self.list_id, self.C)
+        query.send_friend_request(self.A, self.C)  # pending is not enough
+        with self.assertRaisesRegex(ValueError, "not your friend"):
+            query.share_stock_list(self.A, self.list_id, self.C)
+
+    def test_viewer_cannot_change_the_list(self):
+        query.share_stock_list(self.A, self.list_id, self.B)
+        for action in (
+            lambda: query.set_stock_list_item(self.B, self.list_id, "AAPL", 1),
+            lambda: query.rename_stock_list(self.B, self.list_id, "Mine"),
+            lambda: query.set_stock_list_public(self.B, self.list_id, True),
+            lambda: query.share_stock_list(self.B, self.list_id, self.A),
+            lambda: query.delete_stock_list(self.B, self.list_id),
+        ):
+            with self.assertRaisesRegex(ValueError, "Only the list's creator"):
+                action()
+
+    def test_unshare(self):
+        query.share_stock_list(self.A, self.list_id, self.B)
+        query.unshare_stock_list(self.A, self.list_id, self.B)
+        self.assertIsNone(query.get_stock_list(self.B, self.list_id))
+        self.assertEqual(query.get_stock_list(self.A, self.list_id)["visibility"], "PRIVATE")
+        with self.assertRaisesRegex(ValueError, "not shared"):
+            query.unshare_stock_list(self.A, self.list_id, self.B)
+
+    def test_public_list_visible_to_everyone(self):
+        query.set_stock_list_public(self.A, self.list_id, True)
+        lst = query.get_stock_list(self.C, self.list_id)  # C is not a friend
+        self.assertEqual((lst["visibility"], lst["is_owner"]), ("PUBLIC", False))
+        query.set_stock_list_public(self.A, self.list_id, False)
+        self.assertIsNone(query.get_stock_list(self.C, self.list_id))
+
+    def test_making_private_keeps_shares(self):
+        query.share_stock_list(self.A, self.list_id, self.B)
+        query.set_stock_list_public(self.A, self.list_id, True)
+        query.set_stock_list_public(self.A, self.list_id, False)
+        self.assertEqual(query.get_stock_list(self.A, self.list_id)["visibility"], "SHARED")
+        self.assertIsNotNone(query.get_stock_list(self.B, self.list_id))
+
+    def test_unfriending_removes_shares_both_ways(self):
+        b_list = query.create_stock_list(self.B, "Energy")
+        query.share_stock_list(self.A, self.list_id, self.B)
+        query.share_stock_list(self.B, b_list, self.A)
+        query.remove_friend(self.A, self.B)
+        self.assertIsNone(query.get_stock_list(self.B, self.list_id))
+        self.assertIsNone(query.get_stock_list(self.A, b_list))
+        self.assertEqual(query.get_stock_list(self.A, self.list_id)["visibility"], "PRIVATE")
+
+    def test_delete_list_cascades(self):
+        query.set_stock_list_item(self.A, self.list_id, "AAPL", 1)
+        query.share_stock_list(self.A, self.list_id, self.B)
+        self.conn.execute(
+            "INSERT INTO reviews (author, holding_id, content) VALUES (%s, %s, 'Nice')", (self.B, self.list_id)
+        )
+        query.delete_stock_list(self.A, self.list_id)
+        self.assertIsNone(query.get_stock_list(self.A, self.list_id))
+        for table in ("holding_stocks", "holding_access", "reviews"):
+            n = self.conn.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE holding_id = %s",
+                                  (self.list_id,)).fetchone()["n"]
+            self.assertEqual(n, 0, table)
+
+    def test_friend_lists(self):
+        shared = query.create_stock_list(self.B, "Shared one")
+        public = query.create_stock_list(self.B, "Public one")
+        query.create_stock_list(self.B, "Private one")
+        query.share_stock_list(self.B, shared, self.A)
+        query.set_stock_list_public(self.B, public, True)
+        query.set_stock_list_item(self.B, shared, "AAPL", 1)
+        self.conn.execute(
+            "INSERT INTO reviews (author, holding_id, content) VALUES (%s, %s, 'Good')", (self.A, shared)
+        )
+        rows = query.get_friend_lists(self.A, self.B)
+        self.assertEqual([(r["name"], r["visibility"], r["stock_count"], r["my_review"]) for r in rows],
+                         [("Public one", "PUBLIC", 0, False), ("Shared one", "SHARED", 1, True)])
+
+    def test_lists_i_shared_with_friend(self):
+        query.create_stock_list(self.A, "Not shared")
+        query.share_stock_list(self.A, self.list_id, self.B)
+        self.assertEqual([r["name"] for r in query.get_lists_shared_with(self.A, self.B)], ["Tech"])
+
+    def test_friend_detail_requires_friendship(self):
+        for action in (lambda: query.get_friend_lists(self.A, self.C),
+                       lambda: query.get_lists_shared_with(self.A, self.C)):
+            with self.assertRaisesRegex(ValueError, "not your friend"):
+                action()
+
+    def test_statistics_for_a_list(self):
+        query.set_stock_list_item(self.A, self.list_id, "AAPL", 1)
+        query.set_stock_list_item(self.A, self.list_id, "MSFT", 1)
+        query.share_stock_list(self.A, self.list_id, self.B)
+        start, end = date(2017, 2, 7), date(2018, 2, 7)
+        s = query.get_statistics(self.B, "stock_list", self.list_id, start, end)  # a viewer can see them
+        self.assertEqual((s["name"], s["symbols"]), ("Tech", ["AAPL", "MSFT"]))
+        query.set_stock_list_item(self.A, self.list_id, "AAPL", 2)  # editing clears the cache
+        self.assertFalse(query.get_statistics(self.A, "stock_list", self.list_id, start, end)["cached"])
+        with self.assertRaisesRegex(ValueError, "do not have access"):
+            query.get_statistics(self.C, "stock_list", self.list_id, start, end)
 
 
 class ProgressResult(unittest.TextTestResult):

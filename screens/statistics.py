@@ -149,7 +149,8 @@ class StatisticsScreen(AppScreen):
         note = self.query_one("#matrix-note", Static)
         matrix.clear(columns=True)
         if not symbols:
-            note.update("This portfolio has no stocks yet, so there is nothing to compare.")
+            subject = "portfolio" if self.subject_type == "portfolio" else "list"
+            note.update(f"This {subject} has no stocks yet, so there is nothing to compare.")
             return
         matrix.add_columns("", *symbols)
         for a in symbols:

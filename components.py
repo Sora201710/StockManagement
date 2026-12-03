@@ -12,7 +12,7 @@ from textual.message import Message
 from textual.screen import ModalScreen, Screen
 from textual.suggester import SuggestFromList
 from textual.validation import Function
-from textual.widgets import Button, DataTable, Input, Label, Select, Static
+from textual.widgets import Button, DataTable, Input, Label, Select, SelectionList, Static
 from textual_plotext import PlotextPlot
 
 from query import DBError
@@ -28,6 +28,15 @@ def fmt_money(value):
 def right(text):
     """Right-aligned table cell (for numbers)."""
     return Text(str(text), justify="right")
+
+
+VISIBILITY_STYLES = {"PRIVATE": "bold white on grey30", "SHARED": "bold black on yellow",
+                     "PUBLIC": "bold white on green"}
+
+
+def visibility_badge(visibility):
+    """PRIVATE / SHARED / PUBLIC tag for a stock list."""
+    return Text(f" {visibility} ", style=VISIBILITY_STYLES.get(visibility, ""))
 
 
 # ---------------------------------------------------------------------------
@@ -791,3 +800,120 @@ class ConfirmDialog(Dialog):
 
     def action_cancel(self) -> None:
         self.dismiss(False)
+
+
+class StockListItemDialog(Dialog):
+    """M4: symbol and shares for a stock list item.
+
+    existing = {symbol: shares} already in the list. When the symbol is already there, the user
+    chooses whether to replace its share count or add to it. Dismisses with
+    {"symbol", "shares", "add"}, or None if cancelled.
+    """
+
+    MODES = [("Replace the share count", "replace"), ("Add to the share count", "add")]
+
+    def __init__(self, symbols, existing, symbol=None, title="Add stock"):
+        super().__init__()
+        self.symbols = symbols
+        self.existing = existing
+        self.initial = symbol
+        self.title_text = title
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(self.title_text, classes="dialog-title")
+            yield SymbolInput(self.symbols, value=self.initial or "", id="symbol",
+                              disabled=self.initial is not None)
+            yield Input(placeholder="Shares (whole number)", type="integer", id="shares",
+                        value=str(self.existing.get(self.initial, "")))
+            yield Static("", id="already")
+            yield Select(self.MODES, value="replace", allow_blank=False, id="mode")
+            yield Static("", classes="dialog-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("OK", id="ok", variant="primary")
+
+    def on_mount(self) -> None:
+        self._update_mode()
+        self.query_one("#shares" if self.initial else "#symbol", Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "symbol":
+            self._update_mode()
+
+    def _update_mode(self) -> None:
+        symbol = self.query_one("#symbol", SymbolInput).symbol
+        held = self.existing.get(symbol)
+        adding_new = self.initial is None and held is not None  # editing an item just replaces
+        self.query_one("#already", Static).update(
+            f"{symbol} is already in this list ({held} shares)" if adding_new else "")
+        self.query_one("#mode", Select).display = adding_new
+
+    def on_input_submitted(self) -> None:
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            self._submit()
+        else:
+            self.dismiss(None)
+
+    def _submit(self) -> None:
+        error = self.query_one(".dialog-error", Static)
+        symbol = self.query_one("#symbol", SymbolInput).symbol
+        raw = self.query_one("#shares", Input).value.strip()
+        if symbol is None:
+            error.update("Enter a known stock symbol")
+        elif not raw.isdigit() or int(raw) <= 0:
+            error.update("Shares must be a whole number greater than 0")
+        else:
+            add = self.query_one("#mode", Select).display and self.query_one("#mode", Select).value == "add"
+            self.dismiss({"symbol": symbol, "shares": int(raw), "add": add})
+
+
+class ShareListDialog(Dialog):
+    """M5, in one of two modes.
+
+    pick_list: choose one of my lists to share with a friend (from S12).
+        lists = [(holding_id, name)]; dismisses with the holding_id.
+    pick_friends: choose which friends a list is shared with (from S10).
+        friends = [username], shared = already-shared usernames (pre-checked);
+        dismisses with the set of checked usernames.
+    Dismisses with None if cancelled.
+    """
+
+    DEFAULT_CSS = """
+    ShareListDialog SelectionList { height: auto; max-height: 12; margin-bottom: 1; }
+    """
+
+    def __init__(self, title, lists=None, friends=None, shared=()):
+        super().__init__()
+        self.title_text = title
+        self.lists = lists
+        self.friends = friends
+        self.shared = set(shared)
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(self.title_text, classes="dialog-title")
+            if self.lists is not None:
+                yield Select([(name, hid) for hid, name in self.lists], prompt="Choose a list", id="list")
+            else:
+                yield SelectionList(*[(f, f, f in self.shared) for f in self.friends], id="friends")
+            yield Static("", classes="dialog-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Save" if self.lists is None else "Share", id="ok", variant="primary")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id != "ok":
+            self.dismiss(None)
+        elif self.lists is not None:
+            value = self.query_one("#list", Select).value
+            if value is Select.NULL:
+                self.query_one(".dialog-error", Static).update("Choose a list")
+            else:
+                self.dismiss(value)
+        else:
+            self.dismiss(set(self.query_one("#friends", SelectionList).selected))
+

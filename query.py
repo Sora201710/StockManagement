@@ -13,6 +13,7 @@ import functools
 import hashlib
 import hmac
 import json
+import math
 import os
 import threading
 from decimal import Decimal
@@ -505,6 +506,11 @@ def get_holdings(username, portfolio_id):
     """Stocks in a portfolio, valued at each stock's latest close."""
     conn = get_connection()
     p = _owned_portfolio_row(conn, username, portfolio_id)
+    return _holding_rows(conn, p["holding_id"])
+
+
+def _holding_rows(conn, holding_id):
+    """Stocks in a holding (portfolio or stock list), valued at each stock's latest close."""
     return conn.execute(
         """
         SELECT hs.symbol, hs.shares,
@@ -518,7 +524,7 @@ def get_holdings(username, portfolio_id):
         WHERE hs.holding_id = %s
         ORDER BY hs.symbol
         """,
-        (p["holding_id"],),
+        (holding_id,),
     ).fetchall()
 
 
@@ -733,12 +739,15 @@ def get_statistics(username, subject_type, subject_id, start, end, force=False):
     "covariance": {(a, b): v}, "correlation": {(a, b): v}}.
     Raises ValueError for an interval with too little data or a subject the user can't access.
     """
-    if subject_type != "portfolio":
-        raise ValueError("Stock list statistics are not available yet")
     if start >= end:
         raise ValueError("Start date must be before end date")
     conn = get_connection()
-    p = _owned_portfolio_row(conn, username, subject_id)
+    if subject_type == "portfolio":
+        p = _owned_portfolio_row(conn, username, subject_id)
+    elif subject_type == "stock_list":
+        p = _list_access(conn, username, subject_id)
+    else:
+        raise ValueError(f"Unknown subject type {subject_type}")
     key = (p["holding_id"], start, end)
 
     row = None if force else conn.execute(
@@ -793,3 +802,417 @@ def get_home_summary(username):
         "portfolio_count": len(portfolios),
         **counts,
     }
+
+
+# ===========================================================================
+# Friends: S12 Friends, S13 Friend Detail  (business rules: DESIGN_DOC 7.1)
+#
+# friend_requests has one row per (sender, receiver). Two users are friends when a row
+# between them, in either direction, has status 'accepted'. `timestamp` is when the status
+# last changed; it drives the 5-minute cooldown after a rejection or removal.
+# ===========================================================================
+
+COOLDOWN = "5 minutes"
+
+
+def _are_friends(conn, a, b):
+    return conn.execute(
+        """SELECT 1 FROM friend_requests
+           WHERE status = 'accepted'
+             AND ((sender = %(a)s AND receiver = %(b)s) OR (sender = %(b)s AND receiver = %(a)s))""",
+        {"a": a, "b": b},
+    ).fetchone() is not None
+
+
+def _require_friend(conn, username, friend):
+    if not _are_friends(conn, username, friend):
+        raise ValueError(f"{friend} is not your friend")
+
+
+@_db
+def get_friends(username):
+    """[{"username", "since"}] of the user's friends, alphabetical."""
+    return get_connection().execute(
+        """SELECT CASE WHEN sender = %(u)s THEN receiver ELSE sender END AS username,
+                  timestamp AS since
+           FROM friend_requests
+           WHERE status = 'accepted' AND %(u)s IN (sender, receiver)
+           ORDER BY lower(CASE WHEN sender = %(u)s THEN receiver ELSE sender END)""",
+        {"u": username},
+    ).fetchall()
+
+
+@_db
+def get_incoming_requests(username):
+    """[{"username", "sent_at"}] of pending requests sent to the user, newest first."""
+    return get_connection().execute(
+        """SELECT sender AS username, timestamp AS sent_at FROM friend_requests
+           WHERE receiver = %s AND status = 'requesting' ORDER BY timestamp DESC, sender""",
+        (username,),
+    ).fetchall()
+
+
+@_db
+def get_outgoing_requests(username):
+    """[{"username", "sent_at"}] of the user's own pending requests, newest first."""
+    return get_connection().execute(
+        """SELECT receiver AS username, timestamp AS sent_at FROM friend_requests
+           WHERE sender = %s AND status = 'requesting' ORDER BY timestamp DESC, receiver""",
+        (username,),
+    ).fetchall()
+
+
+@_db
+def send_friend_request(username, other):
+    """Send a request to `other` (any case). Returns their username as registered.
+
+    Raises ValueError with the reason when a rule in DESIGN_DOC 7.1 is broken.
+    """
+    other = (other or "").strip()
+    conn = get_connection()
+    with conn.transaction():
+        row = conn.execute("SELECT username FROM users WHERE lower(username) = lower(%s)", (other,)).fetchone()
+        if row is None:
+            raise ValueError("User not found")
+        other = row["username"]
+        if other == username:
+            raise ValueError("You can't befriend yourself")
+
+        rows = conn.execute(
+            f"""SELECT sender, status,
+                       GREATEST(interval '{COOLDOWN}' - (LOCALTIMESTAMP - timestamp), interval '0') AS wait
+                FROM friend_requests
+                WHERE (sender = %(a)s AND receiver = %(b)s) OR (sender = %(b)s AND receiver = %(a)s)
+                FOR UPDATE""",
+            {"a": username, "b": other},
+        ).fetchall()
+        mine = next((r for r in rows if r["sender"] == username), None)
+        theirs = next((r for r in rows if r["sender"] == other), None)
+
+        if any(r["status"] == "accepted" for r in rows):
+            raise ValueError(f"You are already friends with {other}")
+        if mine and mine["status"] == "requesting":
+            raise ValueError(f"Request already sent to {other}")
+        if theirs and theirs["status"] == "requesting":
+            raise ValueError(f"{other} has already sent you a request — accept it in the Incoming tab")
+        # Cooldown: after they rejected me (only I wait), or after a removal either way (both wait).
+        waits = [r["wait"] for r in rows
+                 if r["wait"].total_seconds() > 0
+                 and (r["status"] == "removed" or (r is mine and r["status"] == "rejected"))]
+        if waits:
+            seconds = math.ceil(max(waits).total_seconds())
+            raise ValueError(f"You can send a new request to {other} in {seconds // 60}:{seconds % 60:02d}")
+
+        conn.execute(
+            """INSERT INTO friend_requests (sender, receiver, status, timestamp)
+               VALUES (%s, %s, 'requesting', LOCALTIMESTAMP)
+               ON CONFLICT (sender, receiver)
+               DO UPDATE SET status = 'requesting', timestamp = LOCALTIMESTAMP""",
+            (username, other),
+        )
+    return other
+
+
+def _answer_request(username, sender, status):
+    cur = get_connection().execute(
+        """UPDATE friend_requests SET status = %s, timestamp = LOCALTIMESTAMP
+           WHERE sender = %s AND receiver = %s AND status = 'requesting'""",
+        (status, sender, username),
+    )
+    if cur.rowcount == 0:
+        raise ValueError(f"No pending request from {sender}")
+
+
+@_db
+def accept_friend_request(username, sender):
+    _answer_request(username, sender, "accepted")
+
+
+@_db
+def reject_friend_request(username, sender):
+    """Reject a request; the sender must wait 5 minutes before asking again."""
+    _answer_request(username, sender, "rejected")
+
+
+@_db
+def cancel_friend_request(username, receiver):
+    """Withdraw one of the user's own pending requests (no cooldown)."""
+    cur = get_connection().execute(
+        "DELETE FROM friend_requests WHERE sender = %s AND receiver = %s AND status = 'requesting'",
+        (username, receiver),
+    )
+    if cur.rowcount == 0:
+        raise ValueError(f"No pending request to {receiver}")
+
+
+@_db
+def remove_friend(username, friend):
+    """End a friendship. Both users wait 5 minutes before a new request, and the stock lists
+    they shared with each other stop being shared."""
+    conn = get_connection()
+    with conn.transaction():
+        cur = conn.execute(
+            """UPDATE friend_requests SET status = 'removed', timestamp = LOCALTIMESTAMP
+               WHERE status = 'accepted'
+                 AND ((sender = %(a)s AND receiver = %(b)s) OR (sender = %(b)s AND receiver = %(a)s))""",
+            {"a": username, "b": friend},
+        )
+        if cur.rowcount == 0:
+            raise ValueError(f"{friend} is not your friend")
+        conn.execute(
+            """DELETE FROM holding_access AS v
+               USING holding_access AS o
+               WHERE v.character = 'viewer' AND o.character = 'owner' AND o.holding_id = v.holding_id
+                 AND ((v.username = %(a)s AND o.username = %(b)s)
+                   OR (v.username = %(b)s AND o.username = %(a)s))""",
+            {"a": username, "b": friend},
+        )
+
+
+# ===========================================================================
+# Stock lists: S10 Stock List Detail, and the lists shown on S13  (rules: DESIGN_DOC 7.2)
+#
+# A stock list is a holding with a name. holding_access gives its creator character 'owner'
+# and each friend it is shared with character 'viewer'. Anyone can see a public list.
+# ===========================================================================
+
+# PRIVATE / SHARED / PUBLIC, as the viewing user sees it (h = holdings row).
+_VISIBILITY_SQL = """
+    CASE WHEN h.is_public THEN 'PUBLIC'
+         WHEN EXISTS (SELECT 1 FROM holding_access AS x
+                      WHERE x.holding_id = h.holding_id AND x.character = 'viewer') THEN 'SHARED'
+         ELSE 'PRIVATE' END
+"""
+
+
+def _check_list_name(name):
+    name = (name or "").strip()
+    if not 1 <= len(name) <= 50:
+        raise ValueError("Name must be 1–50 characters")
+    return name
+
+
+def _list_name_taken(conn, username, name, except_id=None):
+    return conn.execute(
+        """SELECT 1 FROM holdings AS h
+           JOIN holding_access AS a ON a.holding_id = h.holding_id AND a.character = 'owner'
+           WHERE a.username = %s AND lower(h.name) = lower(%s) AND h.holding_id IS DISTINCT FROM %s""",
+        (username, name, except_id),
+    ).fetchone() is not None
+
+
+def _list_access(conn, username, holding_id, owner_only=False):
+    """The list as the user may see it, or ValueError if they can't access it.
+
+    Returns {"holding_id", "name", "is_public", "owner", "is_owner", "visibility"}.
+    """
+    row = conn.execute(
+        f"""SELECT h.holding_id, h.name, h.is_public, o.username AS owner,
+                   o.username = %(u)s AS is_owner, {_VISIBILITY_SQL} AS visibility
+            FROM holdings AS h
+            JOIN holding_access AS o ON o.holding_id = h.holding_id AND o.character = 'owner'
+            WHERE h.holding_id = %(id)s
+              AND (h.is_public OR EXISTS (SELECT 1 FROM holding_access AS a
+                                          WHERE a.holding_id = h.holding_id AND a.username = %(u)s
+                                            AND a.character IN ('owner', 'viewer')))""",
+        {"u": username, "id": holding_id},
+    ).fetchone()
+    if row is None:
+        raise ValueError("You do not have access to this list")
+    if owner_only and not row["is_owner"]:
+        raise ValueError("Only the list's creator can change it")
+    return row
+
+
+@_db
+def create_stock_list(username, name):
+    """A new private, empty stock list. Returns its holding_id."""
+    name = _check_list_name(name)
+    conn = get_connection()
+    with conn.transaction():
+        if _list_name_taken(conn, username, name):
+            raise ValueError(f'You already have a stock list named "{name}"')
+        holding_id = conn.execute(
+            "INSERT INTO holdings (name) VALUES (%s) RETURNING holding_id", (name,)
+        ).fetchone()["holding_id"]
+        conn.execute(
+            "INSERT INTO holding_access (username, holding_id, character) VALUES (%s, %s, 'owner')",
+            (username, holding_id),
+        )
+    return holding_id
+
+
+@_db
+def get_my_stock_lists(username):
+    """[{"holding_id", "name", "is_public", "visibility"}] of the lists the user created."""
+    return get_connection().execute(
+        f"""SELECT h.holding_id, h.name, h.is_public, {_VISIBILITY_SQL} AS visibility
+            FROM holdings AS h
+            JOIN holding_access AS a ON a.holding_id = h.holding_id
+            WHERE a.username = %s AND a.character = 'owner'
+            ORDER BY lower(h.name)""",
+        (username,),
+    ).fetchall()
+
+
+@_db
+def get_stock_list(username, holding_id):
+    """S10 header: the list plus its stock count and market value; None if not accessible.
+
+    Owners also get "shared_with": the friends it is shared with (others get []).
+    """
+    conn = get_connection()
+    try:
+        info = _list_access(conn, username, holding_id)
+    except ValueError:
+        return None
+    items = _holding_rows(conn, holding_id)
+    shared_with = []
+    if info["is_owner"]:
+        shared_with = [r["username"] for r in conn.execute(
+            """SELECT username FROM holding_access
+               WHERE holding_id = %s AND character = 'viewer' ORDER BY lower(username)""",
+            (holding_id,),
+        )]
+    return {
+        **info,
+        "stock_count": len(items),
+        "market_value": sum((i["market_value"] or 0 for i in items), Decimal("0")),
+        "shared_with": shared_with,
+    }
+
+
+@_db
+def get_stock_list_items(username, holding_id):
+    """Stocks in a list (same shape as get_holdings), for anyone who can access it."""
+    conn = get_connection()
+    _list_access(conn, username, holding_id)
+    return _holding_rows(conn, holding_id)
+
+
+@_db
+def set_stock_list_item(username, holding_id, symbol, shares, add=False):
+    """Put `shares` of `symbol` in the list, replacing its count (or adding to it with add=True)."""
+    shares = _check_shares(shares)
+    conn = get_connection()
+    with conn.transaction():
+        _list_access(conn, username, holding_id, owner_only=True)
+        if not conn.execute("SELECT 1 FROM stocks WHERE symbol = %s LIMIT 1", (symbol,)).fetchone():
+            raise ValueError(f"Unknown stock symbol {symbol}")
+        conn.execute(
+            f"""INSERT INTO holding_stocks (holding_id, symbol, shares) VALUES (%s, %s, %s)
+                ON CONFLICT (holding_id, symbol) DO UPDATE
+                SET shares = {"holding_stocks.shares + " if add else ""}EXCLUDED.shares""",
+            (holding_id, symbol, shares),
+        )
+        _clear_statistics(conn, holding_id)
+
+
+@_db
+def remove_stock_list_item(username, holding_id, symbol):
+    conn = get_connection()
+    with conn.transaction():
+        _list_access(conn, username, holding_id, owner_only=True)
+        cur = conn.execute(
+            "DELETE FROM holding_stocks WHERE holding_id = %s AND symbol = %s", (holding_id, symbol)
+        )
+        if cur.rowcount == 0:
+            raise ValueError(f"{symbol} is not in this list")
+        _clear_statistics(conn, holding_id)
+
+
+@_db
+def set_stock_list_public(username, holding_id, is_public):
+    """Make a list public or not. Explicit shares are kept either way."""
+    conn = get_connection()
+    with conn.transaction():
+        _list_access(conn, username, holding_id, owner_only=True)
+        conn.execute("UPDATE holdings SET is_public = %s WHERE holding_id = %s", (bool(is_public), holding_id))
+
+
+@_db
+def rename_stock_list(username, holding_id, name):
+    name = _check_list_name(name)
+    conn = get_connection()
+    with conn.transaction():
+        _list_access(conn, username, holding_id, owner_only=True)
+        if _list_name_taken(conn, username, name, except_id=holding_id):
+            raise ValueError(f'You already have a stock list named "{name}"')
+        conn.execute("UPDATE holdings SET name = %s WHERE holding_id = %s", (name, holding_id))
+
+
+@_db
+def delete_stock_list(username, holding_id):
+    """Delete a list with its items, shares, reviews and cached statistics (all cascade)."""
+    conn = get_connection()
+    with conn.transaction():
+        _list_access(conn, username, holding_id, owner_only=True)
+        conn.execute("DELETE FROM holdings WHERE holding_id = %s", (holding_id,))
+
+
+@_db
+def share_stock_list(username, holding_id, friend):
+    """Share one of the user's lists with a current friend."""
+    conn = get_connection()
+    with conn.transaction():
+        _list_access(conn, username, holding_id, owner_only=True)
+        _require_friend(conn, username, friend)
+        cur = conn.execute(
+            """INSERT INTO holding_access (username, holding_id, character) VALUES (%s, %s, 'viewer')
+               ON CONFLICT (username, holding_id) DO NOTHING""",
+            (friend, holding_id),
+        )
+        if cur.rowcount == 0:
+            raise ValueError(f"Already shared with {friend}")
+
+
+@_db
+def unshare_stock_list(username, holding_id, friend):
+    conn = get_connection()
+    with conn.transaction():
+        _list_access(conn, username, holding_id, owner_only=True)
+        cur = conn.execute(
+            "DELETE FROM holding_access WHERE username = %s AND holding_id = %s AND character = 'viewer'",
+            (friend, holding_id),
+        )
+        if cur.rowcount == 0:
+            raise ValueError(f"This list is not shared with {friend}")
+
+
+# Lists created by `owner` that `viewer` can see (shared with them or public).
+_FRIEND_LISTS_SQL = f"""
+SELECT h.holding_id, h.name, {_VISIBILITY_SQL} AS visibility,
+       (SELECT COUNT(*) FROM holding_stocks AS hs WHERE hs.holding_id = h.holding_id) AS stock_count,
+       EXISTS (SELECT 1 FROM reviews AS r
+               WHERE r.holding_id = h.holding_id AND r.author = %(viewer)s) AS my_review
+FROM holdings AS h
+JOIN holding_access AS o ON o.holding_id = h.holding_id AND o.character = 'owner'
+WHERE o.username = %(owner)s AND {{condition}}
+ORDER BY lower(h.name)
+"""
+
+
+@_db
+def get_friend_lists(username, friend):
+    """S13: lists the friend created that are shared with the user or public."""
+    conn = get_connection()
+    _require_friend(conn, username, friend)
+    return conn.execute(
+        _FRIEND_LISTS_SQL.format(condition="""(h.is_public OR EXISTS (
+            SELECT 1 FROM holding_access AS v WHERE v.holding_id = h.holding_id
+              AND v.username = %(viewer)s AND v.character = 'viewer'))"""),
+        {"owner": friend, "viewer": username},
+    ).fetchall()
+
+
+@_db
+def get_lists_shared_with(username, friend):
+    """S13: the user's own lists that are explicitly shared with the friend."""
+    conn = get_connection()
+    _require_friend(conn, username, friend)
+    return conn.execute(
+        _FRIEND_LISTS_SQL.format(condition="""EXISTS (
+            SELECT 1 FROM holding_access AS v WHERE v.holding_id = h.holding_id
+              AND v.username = %(friend)s AND v.character = 'viewer')"""),
+        {"owner": username, "viewer": username, "friend": friend},
+    ).fetchall()
