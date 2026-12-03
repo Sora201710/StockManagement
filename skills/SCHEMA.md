@@ -5,6 +5,21 @@ Relational schema for the Stock Social Network. Each relation keeps its ID from 
 
 Every functional dependency listed has a key on its left-hand side, so each relation is in BCNF.
 
+## Relational Schema
+
+```
+Users(username, password)
+FriendRequests(sender, receiver, status, timestamp)
+Stocks(symbol, timestamp, open, high, low, close, volume)
+Portfolios(portfolio_id, username, name, cash)
+Holdings(holding_id, name, is_public)
+HoldingAccess(username, holding_id, portfolio_id, character)
+HoldingStocks(holding_id, symbol, shares)
+Transactions(transaction_id, holding_id, symbol, shares, timestamp, type, amount)
+Reviews(review_id, author, holding_id, content, created_at, updated_at)
+StatisticsCache(holding_id, start_date, end_date, statistics, computed_at)
+```
+
 ## Overview
 
 | ID | Table | Holds | Used by |
