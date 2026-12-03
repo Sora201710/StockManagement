@@ -380,5 +380,36 @@ class TestAuthQueries(unittest.TestCase):
         self.assertIsNone(query.authenticate("zz_nobody_here", self.PASSWORD))
 
 
+class ProgressResult(unittest.TextTestResult):
+    """Shows "Tests completed: n/total" on one updating line instead of a row of dots."""
+
+    total = 0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.dots = False  # -v (one line per test) still works as usual
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        if not self.showAll:
+            problems = len(self.failures) + len(self.errors)
+            note = f"  ({problems} failed)" if problems else ""
+            self.stream.write(f"\rTests completed: {self.testsRun}/{self.total}{note}")
+            self.stream.flush()
+
+    def printErrors(self):
+        if not self.showAll:
+            self.stream.writeln()  # end the progress line
+        super().printErrors()
+
+
+class ProgressRunner(unittest.TextTestRunner):
+    resultclass = ProgressResult
+
+    def run(self, test):
+        ProgressResult.total = test.countTestCases()
+        return super().run(test)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(testRunner=ProgressRunner)
