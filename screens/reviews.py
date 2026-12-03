@@ -91,12 +91,9 @@ class ReviewsScreen(AppScreen):
             note = "This list isn't public, so you only see your own review."
         self.query_one("#reviews-note", Static).update(note)
 
-        box = self.query_one("#reviews-list", VerticalScroll)
-        box.remove_children()
-        if reviews:
-            box.mount_all(ReviewCard(r, self.username) for r in reviews)
-        else:
-            box.mount(Static("[dim]No reviews yet.[/dim]"))
+        # Rebuilt in one exclusive worker: a reload that starts while the previous one is still
+        # swapping cards replaces it, so cards are never mounted twice.
+        self.run_worker(self._show_cards(reviews), group="review-cards", exclusive=True)
 
         text = self.query_one("#my-review-text", Static)
         if self.mine:
@@ -106,6 +103,14 @@ class ReviewsScreen(AppScreen):
         self.query_one("#write").display = self.mine is None
         self.query_one("#edit").display = self.mine is not None
         self.query_one("#delete-mine").display = self.mine is not None
+
+    async def _show_cards(self, reviews) -> None:
+        box = self.query_one("#reviews-list", VerticalScroll)
+        await box.remove_children()
+        if reviews:
+            await box.mount_all([ReviewCard(r, self.username) for r in reviews])
+        else:
+            await box.mount(Static("[dim]No reviews yet.[/dim]"))
 
     def _run(self, action, success) -> None:
         try:
