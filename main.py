@@ -1,81 +1,35 @@
+"""Entry point: python main.py"""
 
-from textual.app import App, ComposeResult
-from textual.widgets import Input, Button, Static, Header, Footer
-from textual.containers import Container, Vertical, Horizontal
+from textual.app import App
+
+from screens.home import HomeScreen
+from screens.login import LoginScreen
 
 
-class StockManagementApp(App):
-    CSS = """
-    Screen {
-        align: center middle;
-    }
+class StockApp(App):
+    TITLE = "Stock Social Network"
 
-    #login-container {
-        width: 50;
-        height: auto;
-        border: round $primary;
-        padding: 2 4;
-        align: center middle;
-    }
+    def __init__(self):
+        super().__init__()
+        self.user = None  # {"user_id", "username"} once logged in
 
-    #title {
-        text-align: center;
-        text-style: bold;
-        width: 100%;
-        margin-bottom: 2;
-    }
+    def on_mount(self) -> None:
+        self.push_screen(LoginScreen())
 
-    Input {
-        width: 100%;
-        margin-bottom: 1;
-    }
+    def go_home(self) -> None:
+        """Pop back to the Home screen."""
+        if not any(isinstance(s, HomeScreen) for s in self.screen_stack):
+            return
+        while not isinstance(self.screen, HomeScreen):
+            self.pop_screen()
 
-    #buttons {
-        width: 100%;
-        height: auto;
-        align: center middle;
-        margin-top: 1;
-    }
-
-    Button {
-        margin: 0 1;
-    }
-    """
-
-    def compose(self) -> ComposeResult:
-        yield Header()
-
-        with Container(id="login-container"):
-            yield Static("Stock Management System", id="title")
-
-            yield Input(
-                placeholder="Username",
-                id="username"
-            )
-
-            yield Input(
-                placeholder="Password",
-                password=True,
-                id="password"
-            )
-
-            with Horizontal(id="buttons"):
-                yield Button("Login", id="login", variant="primary")
-                yield Button("Register", id="register", variant="success")
-
-        yield Footer()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        username = self.query_one("#username", Input).value
-        password = self.query_one("#password", Input).value
-
-        if event.button.id == "login":
-            self.notify(f"Login requested for {username}")
-
-        elif event.button.id == "register":
-            self.notify(f"Registration requested for {username}")
+    def logout(self) -> None:
+        """Clear the session and return to the Login screen."""
+        self.user = None
+        while len(self.screen_stack) > 2:  # keep the default screen + Home
+            self.pop_screen()
+        self.switch_screen(LoginScreen())
 
 
 if __name__ == "__main__":
-    app = StockManagementApp()
-    app.run()
+    StockApp().run()

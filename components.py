@@ -1,0 +1,301 @@
+"""Reusable UI pieces shared by the screens: base screen, nav bar, tables and dialogs."""
+
+from decimal import Decimal, InvalidOperation
+
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen, Screen
+from textual.widgets import Button, DataTable, Input, Label, Select, Static
+
+
+def fmt_money(value):
+    return f"${value:,.2f}"
+
+
+def right(text):
+    """Right-aligned table cell (for numbers)."""
+    return Text(str(text), justify="right")
+
+
+# ---------------------------------------------------------------------------
+# Base screen + navigation bar
+# ---------------------------------------------------------------------------
+
+class NavBar(Horizontal):
+    """Top bar: Back button, screen title, logged-in username."""
+
+    DEFAULT_CSS = """
+    NavBar {
+        height: 3;
+        dock: top;
+        background: $panel;
+        padding: 0 1;
+    }
+    NavBar #nav-back { min-width: 10; }
+    NavBar #nav-title {
+        width: 1fr;
+        content-align: center middle;
+        height: 3;
+        text-style: bold;
+    }
+    NavBar #nav-user {
+        width: auto;
+        height: 3;
+        content-align: right middle;
+        color: $text-muted;
+    }
+    """
+
+    def __init__(self, title, show_back=True):
+        super().__init__()
+        self.title_text = title
+        self.show_back = show_back
+
+    def compose(self) -> ComposeResult:
+        if self.show_back:
+            yield Button("← Back", id="nav-back")
+        user = self.app.user
+        yield Static(self.title_text, id="nav-title")
+        yield Static(f"👤 {user['username']}" if user else "", id="nav-user")
+
+    def set_title(self, title):
+        self.query_one("#nav-title", Static).update(title)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "nav-back":
+            event.stop()
+            self.screen.action_back()
+
+
+class AppScreen(Screen):
+    """Base class for every screen after login: shared key bindings and refresh-on-return."""
+
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("h", "home", "Home"),
+        Binding("r", "refresh_data", "Refresh"),
+        Binding("ctrl+l", "logout", "Log out"),
+    ]
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+    def action_home(self) -> None:
+        self.app.go_home()
+
+    def action_logout(self) -> None:
+        self.app.logout()
+
+    def action_refresh_data(self) -> None:
+        self.load_data()
+
+    def load_data(self) -> None:
+        """Override: (re)load everything the screen shows from query.py."""
+
+    def on_screen_resume(self) -> None:
+        # Runs when the screen is first shown and every time we come back to it,
+        # so data changed on a child screen or dialog is always up to date.
+        self.load_data()
+
+
+# ---------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------
+
+class HoldingsTable(DataTable):
+    """Symbol, shares and present market value of each holding. Row key = symbol."""
+
+    def on_mount(self) -> None:
+        self.cursor_type = "row"
+        self.zebra_stripes = True
+        self.add_columns("Symbol", "Shares", "Last Close", "Close Date", "Market Value", "% of Total")
+
+    def load(self, holdings) -> None:
+        self.clear()
+        total = sum((h["market_value"] for h in holdings), Decimal("0"))
+        for h in holdings:
+            pct = (h["market_value"] / total * 100) if total else Decimal("0")
+            self.add_row(
+                h["symbol"],
+                right(h["shares"]),
+                right(fmt_money(h["last_close"])),
+                str(h["close_date"]),
+                right(fmt_money(h["market_value"])),
+                right(f"{pct:.1f}%"),
+                key=h["symbol"],
+            )
+
+    def selected_symbol(self):
+        if self.row_count == 0:
+            return None
+        return self.coordinate_to_cell_key(self.cursor_coordinate).row_key.value
+
+
+# ---------------------------------------------------------------------------
+# Dialogs
+# ---------------------------------------------------------------------------
+
+class Dialog(ModalScreen):
+    """Base for pop-up dialogs: centred box, error line, button row, escape cancels (dismiss None)."""
+
+    DEFAULT_CSS = """
+    Dialog {
+        align: center middle;
+    }
+    Dialog > Vertical {
+        width: 60;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    Dialog .dialog-title {
+        text-style: bold;
+        width: 100%;
+        margin-bottom: 1;
+    }
+    Dialog .dialog-error {
+        color: $error;
+        height: auto;
+    }
+    Dialog .dialog-buttons {
+        height: auto;
+        align: right middle;
+        margin-top: 1;
+    }
+    Dialog .dialog-buttons Button { margin-left: 1; }
+    Dialog Input, Dialog Select { margin-bottom: 1; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class NameDialog(Dialog):
+    """Ask for a name (new/rename portfolio or list). Dismisses with the name, or None if cancelled."""
+
+    def __init__(self, title, initial=""):
+        super().__init__()
+        self.title_text = title
+        self.initial = initial
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(self.title_text, classes="dialog-title")
+            yield Input(value=self.initial, placeholder="Name", id="name")
+            yield Static("", classes="dialog-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("OK", id="ok", variant="primary")
+
+    def on_input_submitted(self) -> None:
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            self._submit()
+        else:
+            self.dismiss(None)
+
+    def _submit(self) -> None:
+        name = self.query_one("#name", Input).value.strip()
+        if not name:
+            self.query_one(".dialog-error", Static).update("Name cannot be empty")
+        elif len(name) > 50:
+            self.query_one(".dialog-error", Static).update("Name must be at most 50 characters")
+        else:
+            self.dismiss(name)
+
+
+EXTERNAL = "external"
+
+
+class CashDialog(Dialog):
+    """Deposit / withdraw / transfer cash.
+
+    mode: "deposit", "withdraw" or "transfer".
+    other_portfolios: list of (portfolio_id, name) the money can come from or go to.
+    Dismisses with {"amount": Decimal, "other": portfolio_id or EXTERNAL}, or None if cancelled.
+    """
+
+    def __init__(self, mode, other_portfolios, available_cash):
+        super().__init__()
+        self.mode = mode
+        self.other_portfolios = other_portfolios
+        self.available_cash = available_cash
+
+    def compose(self) -> ComposeResult:
+        titles = {"deposit": "Deposit Cash", "withdraw": "Withdraw Cash", "transfer": "Transfer Cash"}
+        options = [(name, pid) for pid, name in self.other_portfolios]
+        if self.mode != "transfer":
+            options.insert(0, ("External bank account", EXTERNAL))
+        direction = "From" if self.mode == "deposit" else "To"
+
+        with Vertical():
+            yield Label(titles[self.mode], classes="dialog-title")
+            yield Label(f"Available cash: {fmt_money(self.available_cash)}")
+            yield Label(direction)
+            if options:
+                yield Select(options, allow_blank=False, id="other")
+            else:
+                yield Static("You have no other portfolios to transfer to.")
+            yield Label("Amount")
+            yield Input(placeholder="0.00", id="amount")
+            yield Static("", classes="dialog-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("OK", id="ok", variant="primary", disabled=not options)
+
+    def on_mount(self) -> None:
+        self.query_one("#amount", Input).focus()
+
+    def on_input_submitted(self) -> None:
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            self._submit()
+        else:
+            self.dismiss(None)
+
+    def _submit(self) -> None:
+        error = self.query_one(".dialog-error", Static)
+        raw = self.query_one("#amount", Input).value.strip().replace(",", "").lstrip("$")
+        try:
+            amount = Decimal(raw)
+        except InvalidOperation:
+            error.update("Enter a valid amount, e.g. 250.00")
+            return
+        if amount <= 0:
+            error.update("Amount must be greater than 0")
+        elif amount.as_tuple().exponent < -2:
+            error.update("At most 2 decimal places")
+        elif self.mode != "deposit" and amount > self.available_cash:
+            error.update(f"Insufficient cash: have {fmt_money(self.available_cash)}")
+        else:
+            other = self.query_one("#other", Select).value
+            self.dismiss({"amount": amount, "other": other})
+
+
+class ConfirmDialog(Dialog):
+    """Yes/No question. Dismisses with True or False."""
+
+    def __init__(self, message):
+        super().__init__()
+        self.message = message
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(self.message, classes="dialog-title")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("No", id="no")
+                yield Button("Yes", id="yes", variant="error")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "yes")
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
