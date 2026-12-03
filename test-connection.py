@@ -51,19 +51,45 @@ EXPECTED_PRIMARY_KEYS = {
 }
 
 
+NOT_CONNECTED = "Database not connected"
+_connection_problem = ...  # not checked yet
+
+
+def connection_problem():
+    """None if the database can be reached, otherwise why not. Checked once per run."""
+    global _connection_problem
+    if _connection_problem is ...:
+        try:
+            psycopg.connect(**DB_CONFIG).close()
+            _connection_problem = None
+        except psycopg.OperationalError as e:
+            _connection_problem = str(e).strip().splitlines()[0]
+    return _connection_problem
+
+
+def fail_if_not_connected(test):
+    """Every database test fails (not skips) when the database can't be reached."""
+    if connection_problem():
+        test.fail(NOT_CONNECTED)
+
+
 class DatabaseTestCase(unittest.TestCase):
     """Opens one connection for the whole test class."""
 
+    conn = None
+
     @classmethod
     def setUpClass(cls):
-        try:
+        if not connection_problem():
             cls.conn = psycopg.connect(**DB_CONFIG, autocommit=True, row_factory=dict_row)
-        except psycopg.OperationalError as e:
-            raise unittest.SkipTest(f"Database not reachable (is the tunnel open?): {e}")
 
     @classmethod
     def tearDownClass(cls):
-        cls.conn.close()
+        if cls.conn is not None:
+            cls.conn.close()
+
+    def setUp(self):
+        fail_if_not_connected(self)
 
     def rollback_only(self):
         """Transaction that is always rolled back: use for tests that write data."""
@@ -304,14 +330,15 @@ class QueryTestCase(unittest.TestCase):
     so nothing a test creates (users, portfolios, trades, stock rows) is left behind.
     """
 
+    conn = None
+
     @classmethod
     def setUpClass(cls):
-        try:
+        if not connection_problem():
             cls.conn = query.get_connection()
-        except psycopg.OperationalError as e:
-            raise unittest.SkipTest(f"Database not reachable (is the tunnel open?): {e}")
 
     def setUp(self):
+        fail_if_not_connected(self)
         self.transaction = self.conn.transaction(force_rollback=True)
         self.transaction.__enter__()
 
@@ -762,7 +789,27 @@ class ProgressResult(unittest.TextTestResult):
     def printErrors(self):
         if not self.showAll:
             self.stream.writeln()  # end the progress line
-        super().printErrors()
+        problems = [("ERROR", t, e) for t, e in self.errors] + [("FAIL", t, e) for t, e in self.failures]
+        if not problems:
+            return
+
+        # Full tracebacks for real failures; "not connected" ones would all be the same.
+        for flavour, test, err in problems:
+            if NOT_CONNECTED not in err:
+                self.stream.writeln(self.separator1)
+                self.stream.writeln(f"{flavour}: {self.getDescription(test)}")
+                self.stream.writeln(self.separator2)
+                self.stream.writeln(err)
+
+        self.stream.writeln(self.separator1)
+        if any(NOT_CONNECTED in err for _, _, err in problems):
+            self.stream.writeln(f"{NOT_CONNECTED}: {connection_problem()}")
+            self.stream.writeln("Is the VM on and the tunnel open (gcon, then gcdb)?")
+            self.stream.writeln()
+        self.stream.writeln(f"Failed tests ({len(problems)}):")
+        for flavour, test, err in problems:
+            reason = err.strip().splitlines()[-1].removeprefix("AssertionError: ")
+            self.stream.writeln(f"  ✗ {test.id().removeprefix('__main__.')}  — {reason}")
 
 
 class ProgressRunner(unittest.TextTestRunner):
