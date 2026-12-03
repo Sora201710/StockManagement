@@ -94,7 +94,7 @@ class StatisticsScreen(AppScreen):
     def _compute_worker(self, start, end, force) -> None:
         try:
             result = query.get_statistics(
-                self.app.user["user_id"], self.subject_type, self.subject_id, start, end, force
+                self.app.user["username"], self.subject_type, self.subject_id, start, end, force
             )
         except ValueError as e:
             self.app.call_from_thread(self._show_error, str(e))

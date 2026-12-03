@@ -11,7 +11,7 @@ class StockApp(App):
 
     def __init__(self):
         super().__init__()
-        self.user = None  # {"user_id", "username"} once logged in
+        self.user = None  # {"username"} once logged in
 
     def on_mount(self) -> None:
         self.push_screen(LoginScreen())

@@ -5,7 +5,7 @@ from textual.containers import Horizontal
 from textual.widgets import Button, Footer, Static
 
 import query
-from components import EXTERNAL, AppScreen, CashDialog, HoldingsTable, NavBar, fmt_money
+from components import EXTERNAL, AppScreen, BuyStockDialog, CashDialog, HoldingsTable, NavBar, fmt_money
 from screens.statistics import StatisticsScreen
 from screens.stock_detail import StockDetailScreen
 from screens.transactions import TransactionsScreen
@@ -21,7 +21,7 @@ class PortfolioDetailScreen(AppScreen):
     }
     #detail-holdings { height: 1fr; margin: 1 2 0 2; }
     #detail-actions { height: auto; margin: 1 2; }
-    #detail-actions Button { margin-right: 1; }
+    #detail-actions Button { margin-right: 1; min-width: 12; }
     """
 
     def __init__(self, portfolio_id):
@@ -37,17 +37,18 @@ class PortfolioDetailScreen(AppScreen):
             yield Button("Deposit", id="deposit", variant="success")
             yield Button("Withdraw", id="withdraw", variant="warning")
             yield Button("Transfer", id="transfer")
-            yield Button("Buy / Sell & History", id="transactions", variant="primary")
+            yield Button("Buy Stock", id="buy", variant="primary")
+            yield Button("Transactions", id="transactions")
             yield Button("Statistics", id="statistics")
             yield Button("View Stock", id="view-stock")
         yield Footer()
 
     @property
-    def user_id(self):
-        return self.app.user["user_id"]
+    def username(self):
+        return self.app.user["username"]
 
     def load_data(self) -> None:
-        self.portfolio = query.get_portfolio(self.user_id, self.portfolio_id)
+        self.portfolio = query.get_portfolio(self.username, self.portfolio_id)
         if self.portfolio is None:
             self.notify("Portfolio not found", severity="error")
             self.app.pop_screen()
@@ -71,19 +72,41 @@ class PortfolioDetailScreen(AppScreen):
             case "deposit" | "withdraw" | "transfer" as mode:
                 others = [
                     (p["portfolio_id"], p["name"])
-                    for p in query.get_portfolios(self.user_id)
+                    for p in query.get_portfolios(self.username)
                     if p["portfolio_id"] != self.portfolio_id
                 ]
                 self.app.push_screen(
                     CashDialog(mode, others, self.portfolio["cash"]),
                     lambda result: self._move_cash(mode, result),
                 )
+            case "buy":
+                self._open_buy_dialog()
             case "view-stock":
                 self._view_stock()
             case "transactions":
                 self.app.push_screen(TransactionsScreen(self.portfolio_id))
             case "statistics":
                 self.app.push_screen(StatisticsScreen("portfolio", self.portfolio_id))
+
+    def _open_buy_dialog(self) -> None:
+        stocks = self.safe(query.search_stocks, "")
+        if stocks is None:
+            return
+        # Start on the highlighted holding, so buying more of it is quick.
+        initial = self.query_one(HoldingsTable).selected_symbol()
+        self.app.push_screen(BuyStockDialog(stocks, self.portfolio["cash"], initial), self._buy)
+
+    def _buy(self, order) -> None:
+        if order is None:
+            return
+        symbol, shares, price = order["symbol"], order["shares"], order["price"]
+        try:
+            query.buy_stock(self.username, self.portfolio_id, symbol, shares, price)
+        except ValueError as e:
+            self.notify(str(e), severity="error")
+            return
+        self.notify(f"Bought {shares} {symbol} for {fmt_money(shares * price)}")
+        self.load_data()
 
     def _view_stock(self) -> None:
         symbol = self.query_one(HoldingsTable).selected_symbol()
@@ -98,13 +121,13 @@ class PortfolioDetailScreen(AppScreen):
         amount, other = result["amount"], result["other"]
         try:
             if mode == "deposit" and other == EXTERNAL:
-                query.deposit(self.user_id, self.portfolio_id, amount)
+                query.deposit(self.username, self.portfolio_id, amount)
             elif mode == "deposit":
-                query.transfer(self.user_id, other, self.portfolio_id, amount)
+                query.transfer(self.username, other, self.portfolio_id, amount)
             elif other == EXTERNAL:
-                query.withdraw(self.user_id, self.portfolio_id, amount)
+                query.withdraw(self.username, self.portfolio_id, amount)
             else:
-                query.transfer(self.user_id, self.portfolio_id, other, amount)
+                query.transfer(self.username, self.portfolio_id, other, amount)
         except ValueError as e:
             self.notify(str(e), severity="error")
             return

@@ -5,15 +5,17 @@ Screens import functions from this module and never run SQL themselves.
 Stock data (S6, S8 and every price lookup) comes from the real `stocks` table:
     stocks(symbol, timestamp, open, high, low, close, volume), PRIMARY KEY (symbol, timestamp)
 
-Users, portfolios, transactions and statistics are still SIMULATED in memory (marked below).
+Login / register use the real `users` table; passwords are stored as salted scrypt hashes.
+Portfolios, transactions and statistics are still SIMULATED in memory (marked below).
 To move one of them to the real database, replace the function body with SQL run through
 get_connection(), keeping the same arguments and returned dict shapes.
-
-Simulated login: username "demo", password "demo1234".
 """
 
 import functools
+import hashlib
+import hmac
 import math
+import os
 import random
 import statistics
 import threading
@@ -73,39 +75,23 @@ def _db(func):
 
 
 # ---------------------------------------------------------------------------
-# SIMULATED data for users, portfolios, transactions and statistics
-# (remove once their real queries are in place)
+# SIMULATED data for portfolios, transactions and statistics
+# (remove once their real queries are in place). It lives in memory, keyed by
+# username, so it starts empty each time the app runs.
 # ---------------------------------------------------------------------------
-
-_users = {
-    "demo": {"user_id": 1, "username": "demo", "password": "demo1234"},
-}
 
 # Only the simulated statistics use this fake price history; everything else reads `stocks`.
 _SIM_LAST_DAY = date(2018, 2, 7)
 _SIM_FIRST_DAY = date(2013, 2, 8)
 _SIM_MARKET = ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "JNJ", "XOM"]
 
-# Prices the seeded "buy" transactions happened at (2018-01-04).
-_SEED_BUY_PRICES = {
-    "AAPL": Decimal("173.03"), "MSFT": Decimal("87.11"), "GOOGL": Decimal("1086.40"),
-    "JNJ": Decimal("140.00"), "XOM": Decimal("88.35"),
-}
-
-_portfolios = {
-    1: {"portfolio_id": 1, "owner_id": 1, "name": "Main", "cash": Decimal("5000.00")},
-    2: {"portfolio_id": 2, "owner_id": 1, "name": "Retirement", "cash": Decimal("1250.50")},
-}
-
-_holdings = {  # portfolio_id -> {symbol: shares}
-    1: {"AAPL": 10, "MSFT": 25, "GOOGL": 2},
-    2: {"JNJ": 40, "XOM": 15},
-}
+_portfolios = {}     # portfolio_id -> {"portfolio_id", "owner", "name", "cash"}
+_holdings = {}       # portfolio_id -> {symbol: shares}
 
 _transactions = {}   # portfolio_id -> list of transaction dicts (oldest first)
 _stats_cache = {}    # (subject_type, subject_id, start, end) -> statistics dict
-_stock_list_counts = {1: 2}        # user_id -> number of stock lists
-_pending_friend_requests = {1: 1}  # user_id -> number of incoming requests
+_stock_list_counts = {}       # username -> number of stock lists
+_pending_friend_requests = {}  # username -> number of incoming requests
 
 _CENT = Decimal("0.01")
 
@@ -160,25 +146,15 @@ def _record(portfolio_id, kind, amount, symbol=None, shares=None, when=None):
     })
 
 
-def _seed_transactions():
-    """Create a deposit + buys that lead to the starting cash and holdings above."""
-    for pid, holdings in _holdings.items():
-        p = _portfolios[pid]
-        costs = {s: _SEED_BUY_PRICES[s] * n for s, n in holdings.items()}
-        final_cash = p["cash"]
-        p["cash"] = final_cash + sum(costs.values())
-        _record(pid, "DEPOSIT", p["cash"], when=datetime(2018, 1, 3, 9, 30))
-        for i, (symbol, cost) in enumerate(costs.items()):
-            p["cash"] -= cost
-            _record(pid, "BUY", -cost, symbol, holdings[symbol], datetime(2018, 1, 4, 10, i))
+def _ensure_default_portfolio(username):
+    """Mirror the real "Main" portfolio that register_user() creates, in the simulated store."""
+    if not any(p["owner"] == username for p in _portfolios.values()):
+        create_portfolio(username, "Main")
 
 
-_seed_transactions()
-
-
-def _owned_portfolio(user_id, portfolio_id):
+def _owned_portfolio(username, portfolio_id):
     p = _portfolios.get(portfolio_id)
-    if p is None or p["owner_id"] != user_id:
+    if p is None or p["owner"] != username:
         raise ValueError("Portfolio not found")
     return p
 
@@ -206,35 +182,93 @@ def _invalidate_stats(subject_type, subject_id):
 # Users / auth
 # ---------------------------------------------------------------------------
 
+# scrypt settings: 2^14 iterations of memory-hard hashing (about 50 ms per hash).
+_SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
+_SALT_BYTES = 16
+
+
+def hash_password(password):
+    """Salted scrypt hash of a password, stored as "scrypt$n$r$p$salt$hash" (hex, 114 characters).
+
+    Every call uses a new random salt, so the same password never produces the same stored value.
+    """
+    salt = os.urandom(_SALT_BYTES)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=32)
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password, stored):
+    """True if `password` matches a value made by hash_password()."""
+    try:
+        algorithm, n, r, p, salt_hex, hash_hex = stored.split("$")
+        if algorithm != "scrypt":
+            return False
+        digest = hashlib.scrypt(
+            password.encode(), salt=bytes.fromhex(salt_hex),
+            n=int(n), r=int(r), p=int(p), dklen=len(hash_hex) // 2,
+        )
+    except ValueError:  # malformed stored value
+        return False
+    return hmac.compare_digest(digest.hex(), hash_hex)
+
+
+@_db
 def authenticate(username, password):
-    """Return {"user_id", "username"} if the credentials are valid, else None."""
-    u = _users.get(username.lower())
-    if u is None or u["password"] != password:
+    """Return {"username"} if the credentials are valid, else None.
+
+    Usernames are matched ignoring case; the returned username has its registered spelling.
+    """
+    row = get_connection().execute(
+        "SELECT username, password FROM users WHERE lower(username) = lower(%s)", (username,)
+    ).fetchone()
+    if row is None or not verify_password(password, row["password"]):
         return None
-    return {"user_id": u["user_id"], "username": u["username"]}
+    return {"username": row["username"]}
 
 
+@_db
 def register_user(username, password):
-    """Create a user and their default "Main" portfolio. Raises ValueError if the username is taken."""
-    if username.lower() in _users:
-        raise ValueError("Username already exists")
-    user_id = max(u["user_id"] for u in _users.values()) + 1
-    _users[username.lower()] = {"user_id": user_id, "username": username, "password": password}
-    create_portfolio(user_id, "Main")
-    return {"user_id": user_id, "username": username}
+    """Create a user and their default "Main" portfolio, all in one transaction.
+
+    Raises ValueError if the username is taken (ignoring case) or not 3–30 letters, digits or _.
+    """
+    conn = get_connection()
+    try:
+        with conn.transaction():
+            conn.execute(
+                "INSERT INTO users (username, password) VALUES (%s, %s)",
+                (username, hash_password(password)),
+            )
+            portfolio_id = conn.execute(
+                "INSERT INTO portfolios (username, name) VALUES (%s, 'Main') RETURNING portfolio_id",
+                (username,),
+            ).fetchone()["portfolio_id"]
+            holding_id = conn.execute(
+                "INSERT INTO holdings DEFAULT VALUES RETURNING holding_id"
+            ).fetchone()["holding_id"]
+            conn.execute(
+                """INSERT INTO holding_access (username, holding_id, portfolio_id, character)
+                   VALUES (%s, %s, %s, 'holder')""",
+                (username, holding_id, portfolio_id),
+            )
+    except psycopg.errors.UniqueViolation:
+        raise ValueError("Username already exists") from None
+    except (psycopg.errors.CheckViolation, psycopg.errors.StringDataRightTruncation):
+        raise ValueError("Username: 3–30 letters, digits or _") from None
+    return {"username": username}
 
 
 # ---------------------------------------------------------------------------
 # Home
 # ---------------------------------------------------------------------------
 
-def get_home_summary(user_id):
-    portfolios = get_portfolios(user_id)
+def get_home_summary(username):
+    portfolios = get_portfolios(username)
     return {
         "net_worth": sum((p["total_value"] for p in portfolios), Decimal("0")),
         "portfolio_count": len(portfolios),
-        "stock_list_count": _stock_list_counts.get(user_id, 0),
-        "pending_requests": _pending_friend_requests.get(user_id, 0),
+        "stock_list_count": _stock_list_counts.get(username, 0),
+        "pending_requests": _pending_friend_requests.get(username, 0),
     }
 
 
@@ -242,15 +276,16 @@ def get_home_summary(user_id):
 # Portfolios
 # ---------------------------------------------------------------------------
 
-def get_portfolios(user_id):
+def get_portfolios(username):
     """All portfolios owned by the user, with cash, holdings value and total value."""
-    return [_portfolio_row(p) for p in _portfolios.values() if p["owner_id"] == user_id]
+    _ensure_default_portfolio(username)
+    return [_portfolio_row(p) for p in _portfolios.values() if p["owner"] == username]
 
 
-def get_portfolio(user_id, portfolio_id):
+def get_portfolio(username, portfolio_id):
     """One portfolio summary, or None if it does not exist or is not the user's."""
     try:
-        return _portfolio_row(_owned_portfolio(user_id, portfolio_id))
+        return _portfolio_row(_owned_portfolio(username, portfolio_id))
     except ValueError:
         return None
 
@@ -271,29 +306,29 @@ def get_holdings(portfolio_id):
     return rows
 
 
-def create_portfolio(user_id, name):
-    if any(p["owner_id"] == user_id and p["name"].lower() == name.lower() for p in _portfolios.values()):
+def create_portfolio(username, name):
+    if any(p["owner"] == username and p["name"].lower() == name.lower() for p in _portfolios.values()):
         raise ValueError(f'You already have a portfolio named "{name}"')
     pid = max(_portfolios, default=0) + 1
-    _portfolios[pid] = {"portfolio_id": pid, "owner_id": user_id, "name": name, "cash": Decimal("0.00")}
+    _portfolios[pid] = {"portfolio_id": pid, "owner": username, "name": name, "cash": Decimal("0.00")}
     _holdings[pid] = {}
     return pid
 
 
-def rename_portfolio(user_id, portfolio_id, name):
-    p = _owned_portfolio(user_id, portfolio_id)
+def rename_portfolio(username, portfolio_id, name):
+    p = _owned_portfolio(username, portfolio_id)
     if any(
-        q["owner_id"] == user_id and q["portfolio_id"] != portfolio_id and q["name"].lower() == name.lower()
+        q["owner"] == username and q["portfolio_id"] != portfolio_id and q["name"].lower() == name.lower()
         for q in _portfolios.values()
     ):
         raise ValueError(f'You already have a portfolio named "{name}"')
     p["name"] = name
 
 
-def delete_portfolio(user_id, portfolio_id):
+def delete_portfolio(username, portfolio_id):
     """Allowed only for an empty portfolio (no holdings, $0 cash), and never the user's last one."""
-    p = _owned_portfolio(user_id, portfolio_id)
-    if sum(1 for q in _portfolios.values() if q["owner_id"] == user_id) <= 1:
+    p = _owned_portfolio(username, portfolio_id)
+    if sum(1 for q in _portfolios.values() if q["owner"] == username) <= 1:
         raise ValueError("You can't delete your only portfolio")
     if _holdings.get(portfolio_id) or p["cash"] != 0:
         raise ValueError("Sell all holdings and move all cash out before deleting")
@@ -302,27 +337,27 @@ def delete_portfolio(user_id, portfolio_id):
     _transactions.pop(portfolio_id, None)
 
 
-def deposit(user_id, portfolio_id, amount):
+def deposit(username, portfolio_id, amount):
     """Deposit from an external bank account."""
-    _owned_portfolio(user_id, portfolio_id)["cash"] += amount
+    _owned_portfolio(username, portfolio_id)["cash"] += amount
     _record(portfolio_id, "DEPOSIT", amount)
 
 
-def withdraw(user_id, portfolio_id, amount):
+def withdraw(username, portfolio_id, amount):
     """Withdraw to an external bank account."""
-    p = _owned_portfolio(user_id, portfolio_id)
+    p = _owned_portfolio(username, portfolio_id)
     if amount > p["cash"]:
         raise ValueError(f"Insufficient cash: have ${p['cash']:,.2f}")
     p["cash"] -= amount
     _record(portfolio_id, "WITHDRAW", -amount)
 
 
-def transfer(user_id, from_portfolio_id, to_portfolio_id, amount):
+def transfer(username, from_portfolio_id, to_portfolio_id, amount):
     """Move cash between two of the user's portfolios."""
     if from_portfolio_id == to_portfolio_id:
         raise ValueError("Source and destination must differ")
-    src = _owned_portfolio(user_id, from_portfolio_id)
-    dst = _owned_portfolio(user_id, to_portfolio_id)
+    src = _owned_portfolio(username, from_portfolio_id)
+    dst = _owned_portfolio(username, to_portfolio_id)
     if amount > src["cash"]:
         raise ValueError(f"Insufficient cash in {src['name']}: have ${src['cash']:,.2f}")
     src["cash"] -= amount
@@ -335,9 +370,9 @@ def transfer(user_id, from_portfolio_id, to_portfolio_id, amount):
 # Transactions (buy / sell)
 # ---------------------------------------------------------------------------
 
-def get_transactions(user_id, portfolio_id):
+def get_transactions(username, portfolio_id):
     """All transactions of a portfolio, newest first. price = |amount| / shares for trades."""
-    _owned_portfolio(user_id, portfolio_id)
+    _owned_portfolio(username, portfolio_id)
     rows = []
     for t in reversed(_transactions.get(portfolio_id, [])):
         price = abs(t["amount"]) / t["shares"] if t["shares"] else None
@@ -349,8 +384,8 @@ def get_shares_held(portfolio_id, symbol):
     return _holdings.get(portfolio_id, {}).get(symbol, 0)
 
 
-def buy_stock(user_id, portfolio_id, symbol, shares, price):
-    p = _owned_portfolio(user_id, portfolio_id)
+def buy_stock(username, portfolio_id, symbol, shares, price):
+    p = _owned_portfolio(username, portfolio_id)
     cost = price * shares
     if cost > p["cash"]:
         raise ValueError(f"Insufficient cash: need ${cost:,.2f}, have ${p['cash']:,.2f}")
@@ -361,8 +396,8 @@ def buy_stock(user_id, portfolio_id, symbol, shares, price):
     _invalidate_stats("portfolio", portfolio_id)
 
 
-def sell_stock(user_id, portfolio_id, symbol, shares, price):
-    p = _owned_portfolio(user_id, portfolio_id)
+def sell_stock(username, portfolio_id, symbol, shares, price):
+    p = _owned_portfolio(username, portfolio_id)
     held = get_shares_held(portfolio_id, symbol)
     if shares > held:
         raise ValueError(f"You only hold {held} shares of {symbol}")
@@ -561,7 +596,7 @@ def _daily_returns(symbol, start, end):
     return {b["date"]: b["close"] / a["close"] - 1 for a, b in zip(rows, rows[1:])}
 
 
-def get_statistics(user_id, subject_type, subject_id, start, end, force=False):
+def get_statistics(username, subject_type, subject_id, start, end, force=False):
     """SIMULATED statistics of a portfolio (or, later, a stock list) over [start, end].
 
     Returns {"name", "computed_at", "cached", "symbols", "stocks": [...], "covariance": {(a, b): v},
@@ -570,7 +605,7 @@ def get_statistics(user_id, subject_type, subject_id, start, end, force=False):
     """
     if subject_type != "portfolio":
         raise ValueError("Stock list statistics are not available yet")
-    p = _owned_portfolio(user_id, subject_id)
+    p = _owned_portfolio(username, subject_id)
     key = (subject_type, subject_id, start, end)
     if not force and key in _stats_cache:
         return {**_stats_cache[key], "cached": True}

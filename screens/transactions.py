@@ -47,8 +47,8 @@ class TransactionsScreen(AppScreen):
         self.auto_price = None  # price we filled in from the latest close (to know if the user changed it)
 
     @property
-    def user_id(self):
-        return self.app.user["user_id"]
+    def username(self):
+        return self.app.user["username"]
 
     def compose(self) -> ComposeResult:
         yield NavBar("Transactions")
@@ -83,7 +83,7 @@ class TransactionsScreen(AppScreen):
     # -- data ---------------------------------------------------------------
 
     def load_data(self) -> None:
-        self.portfolio = query.get_portfolio(self.user_id, self.portfolio_id)
+        self.portfolio = query.get_portfolio(self.username, self.portfolio_id)
         if self.portfolio is None:
             self.notify("Portfolio not found", severity="error")
             self.app.pop_screen()
@@ -97,7 +97,7 @@ class TransactionsScreen(AppScreen):
         kind = self.query_one("#history-filter", Select).value
         table = self.query_one("#history-table", DataTable)
         table.clear()
-        for t in query.get_transactions(self.user_id, self.portfolio_id):
+        for t in query.get_transactions(self.username, self.portfolio_id):
             is_trade = t["type"] in TRADE_TYPES
             if (kind == "trades" and not is_trade) or (kind == "cash" and is_trade):
                 continue
@@ -195,7 +195,7 @@ class TransactionsScreen(AppScreen):
     def _trade(self, side, symbol, shares, price) -> None:
         action = query.buy_stock if side == "buy" else query.sell_stock
         try:
-            action(self.user_id, self.portfolio_id, symbol, shares, price)
+            action(self.username, self.portfolio_id, symbol, shares, price)
         except ValueError as e:
             self.query_one("#trade-error", Static).update(str(e))
             return

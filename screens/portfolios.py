@@ -34,14 +34,14 @@ class PortfoliosScreen(AppScreen):
         self.query_one(DataTable).add_columns("Name", "Cash", "Holdings Value", "Total Value", "# Stocks")
 
     @property
-    def user_id(self):
-        return self.app.user["user_id"]
+    def username(self):
+        return self.app.user["username"]
 
     def load_data(self) -> None:
         table = self.query_one(DataTable)
         cursor = table.cursor_row
         table.clear()
-        portfolios = query.get_portfolios(self.user_id)
+        portfolios = query.get_portfolios(self.username)
         for p in portfolios:
             table.add_row(
                 p["name"],
@@ -103,12 +103,12 @@ class PortfoliosScreen(AppScreen):
 
     def _create(self, name):
         if name:
-            self._run(lambda: query.create_portfolio(self.user_id, name), f'Created "{name}"')
+            self._run(lambda: query.create_portfolio(self.username, name), f'Created "{name}"')
 
     def _rename(self, pid, name):
         if name:
-            self._run(lambda: query.rename_portfolio(self.user_id, pid, name), f'Renamed to "{name}"')
+            self._run(lambda: query.rename_portfolio(self.username, pid, name), f'Renamed to "{name}"')
 
     def _delete(self, pid, confirmed):
         if confirmed:
-            self._run(lambda: query.delete_portfolio(self.user_id, pid), "Portfolio deleted")
+            self._run(lambda: query.delete_portfolio(self.username, pid), "Portfolio deleted")

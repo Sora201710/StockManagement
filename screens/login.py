@@ -46,12 +46,6 @@ class LoginScreen(Screen):
         height: auto;
         margin-top: 1;
     }
-    #login-hint {
-        width: 100%;
-        text-align: center;
-        color: $text-muted;
-        margin-top: 1;
-    }
     """
 
     def compose(self) -> ComposeResult:
@@ -64,7 +58,6 @@ class LoginScreen(Screen):
                 yield Button("Login", id="login", variant="primary")
                 yield Button("Register", id="register", variant="success")
             yield Static("", id="login-status")
-            yield Static("Demo account: demo / demo1234", id="login-hint")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -99,7 +92,11 @@ class LoginScreen(Screen):
         creds = self._credentials()
         if creds is None:
             return
-        user = query.authenticate(*creds)
+        try:
+            user = query.authenticate(*creds)
+        except query.DBError as e:
+            self._status(str(e), error=True)
+            return
         if user is None:
             self._status("Invalid username or password", error=True)
             return
@@ -119,7 +116,7 @@ class LoginScreen(Screen):
             return
         try:
             query.register_user(username, password)
-        except ValueError as e:
+        except (ValueError, query.DBError) as e:
             self._status(str(e), error=True)
             return
         self.query_one("#password", Input).value = ""

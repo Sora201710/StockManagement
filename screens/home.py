@@ -52,7 +52,7 @@ class HomeScreen(AppScreen):
         yield Footer()
 
     def load_data(self) -> None:
-        s = query.get_home_summary(self.app.user["user_id"])
+        s = query.get_home_summary(self.app.user["username"])
         requests = s["pending_requests"]
         requests_line = (
             f"[b yellow]Pending friend requests: {requests}[/]" if requests else "Pending friend requests: 0"

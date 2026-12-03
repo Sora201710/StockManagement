@@ -12,6 +12,8 @@ import unittest
 import psycopg
 from psycopg.rows import dict_row
 
+import query
+
 DB_CONFIG = {
     "host": "localhost",
     "port": 5433,
@@ -261,6 +263,121 @@ class TestAppTables(DatabaseTestCase):
                         f"SELECT COUNT(*) AS n FROM {table} WHERE holding_id = %s", (hid,)
                     ).fetchone()["n"]
                     self.assertEqual(n, 0)
+
+
+class TestPasswordHashing(unittest.TestCase):
+    """query.hash_password / verify_password (no database needed)."""
+
+    def test_hash_is_not_the_password(self):
+        stored = query.hash_password("secret123")
+        self.assertNotIn("secret123", stored)
+        self.assertTrue(stored.startswith("scrypt$"))
+
+    def test_hash_fits_the_password_column(self):
+        self.assertLessEqual(len(query.hash_password("x" * 200)), 128)  # users.password is VARCHAR(128)
+
+    def test_same_password_gets_a_different_salt_each_time(self):
+        a, b = query.hash_password("secret123"), query.hash_password("secret123")
+        self.assertNotEqual(a, b)
+        self.assertNotEqual(a.split("$")[4], b.split("$")[4])  # the salt part
+
+    def test_verify_accepts_the_right_password(self):
+        self.assertTrue(query.verify_password("secret123", query.hash_password("secret123")))
+
+    def test_verify_rejects_a_wrong_password(self):
+        stored = query.hash_password("secret123")
+        self.assertFalse(query.verify_password("secret124", stored))
+        self.assertFalse(query.verify_password("", stored))
+
+    def test_verify_rejects_malformed_values(self):
+        for bad in ("", "secret123", "md5$abc", "scrypt$1$2$3$zz$zz"):
+            with self.subTest(stored=bad):
+                self.assertFalse(query.verify_password("secret123", bad))
+
+
+class TestAuthQueries(unittest.TestCase):
+    """query.register_user / authenticate against the real tables.
+
+    Each test runs inside a transaction on query.py's own connection and is rolled back,
+    so no test users are left behind.
+    """
+
+    USER, PASSWORD = "zz_test_login", "correct-horse-1"
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.conn = query.get_connection()
+        except psycopg.OperationalError as e:
+            raise unittest.SkipTest(f"Database not reachable (is the tunnel open?): {e}")
+
+    def setUp(self):
+        self.transaction = self.conn.transaction(force_rollback=True)
+        self.transaction.__enter__()
+
+    def tearDown(self):
+        self.transaction.__exit__(None, None, None)
+
+    def stored_password(self, username):
+        row = self.conn.execute("SELECT password FROM users WHERE username = %s", (username,)).fetchone()
+        return row and row["password"]
+
+    def test_register_stores_a_salted_hash(self):
+        self.assertEqual(query.register_user(self.USER, self.PASSWORD), {"username": self.USER})
+        stored = self.stored_password(self.USER)
+        self.assertIsNotNone(stored)
+        self.assertNotEqual(stored, self.PASSWORD)
+        self.assertNotIn(self.PASSWORD, stored)
+        self.assertTrue(query.verify_password(self.PASSWORD, stored))
+
+    def test_register_creates_default_portfolio(self):
+        query.register_user(self.USER, self.PASSWORD)
+        row = self.conn.execute(
+            """SELECT p.name, p.cash, a.character
+               FROM portfolios p JOIN holding_access a ON a.portfolio_id = p.portfolio_id
+               WHERE p.username = %s""",
+            (self.USER,),
+        ).fetchall()
+        self.assertEqual(len(row), 1)
+        self.assertEqual((row[0]["name"], row[0]["cash"], row[0]["character"]), ("Main", 0, "holder"))
+
+    def test_register_rejects_duplicate_username(self):
+        query.register_user(self.USER, self.PASSWORD)
+        for name in (self.USER, self.USER.upper()):  # also when only the case differs
+            with self.subTest(username=name):
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    query.register_user(name, "another-password")
+
+    def test_register_rejects_invalid_username(self):
+        for name in ("ab", "has space", "x" * 31, "semi;colon"):
+            with self.subTest(username=name):
+                with self.assertRaises(ValueError):
+                    query.register_user(name, self.PASSWORD)
+
+    def test_failed_register_leaves_nothing_behind(self):
+        query.register_user(self.USER, self.PASSWORD)
+        with self.assertRaises(ValueError):
+            query.register_user(self.USER, "another-password")
+        n = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM portfolios WHERE username = %s", (self.USER,)
+        ).fetchone()["n"]
+        self.assertEqual(n, 1)  # the duplicate attempt did not add a second portfolio
+
+    def test_login_with_correct_password(self):
+        query.register_user(self.USER, self.PASSWORD)
+        self.assertEqual(query.authenticate(self.USER, self.PASSWORD), {"username": self.USER})
+
+    def test_login_ignores_username_case(self):
+        query.register_user(self.USER, self.PASSWORD)
+        self.assertEqual(query.authenticate(self.USER.upper(), self.PASSWORD), {"username": self.USER})
+
+    def test_login_with_wrong_password(self):
+        query.register_user(self.USER, self.PASSWORD)
+        self.assertIsNone(query.authenticate(self.USER, "wrong-password"))
+        self.assertIsNone(query.authenticate(self.USER, self.PASSWORD.upper()))
+
+    def test_login_unknown_user(self):
+        self.assertIsNone(query.authenticate("zz_nobody_here", self.PASSWORD))
 
 
 if __name__ == "__main__":

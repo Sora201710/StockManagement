@@ -20,7 +20,9 @@ from query import DBError
 
 def fmt_money(value):
     """$1,234.56, or an em dash when the value is missing (some stock rows have no open price)."""
-    return "—" if value is None else f"${value:,.2f}"
+    if value is None:
+        return "—"
+    return f"-${-value:,.2f}" if value < 0 else f"${value:,.2f}"
 
 
 def right(text):
@@ -106,6 +108,8 @@ class AppScreen(Screen):
     def on_screen_resume(self) -> None:
         # Runs when the screen is first shown and every time we come back to it,
         # so data changed on a child screen or dialog is always up to date.
+        if self.app.user is None:  # passing through this screen while logging out
+            return
         self.safe(self.load_data)
 
     def safe(self, func, *args):
@@ -612,6 +616,160 @@ class AddStockDataDialog(Dialog):
             "symbol": symbol, "day": day, **prices, "volume": int(volume),
             "is_new": symbol not in self.known_symbols,
         }
+
+
+class BuyStockDialog(Dialog):
+    """Pick a stock from a searchable list and choose how many shares to buy.
+
+    stocks: rows like query.search_stocks() returns (symbol, latest_date, latest_close, prev_close).
+    The highlighted row is the selected stock. Dismisses with {"symbol", "shares", "price"}, or None.
+    """
+
+    DEFAULT_CSS = """
+    BuyStockDialog > Vertical { width: 76; height: 90%; }
+    BuyStockDialog .dialog-title { margin-bottom: 0; }
+    BuyStockDialog #buy-search { margin: 1 0 0 0; }
+    BuyStockDialog #buy-table { height: 1fr; min-height: 4; margin: 1 0 0 0; }
+    BuyStockDialog #buy-selected { text-style: bold; height: auto; }
+    BuyStockDialog #buy-fields { height: auto; margin-top: 1; }
+    BuyStockDialog #buy-fields Vertical { height: auto; width: 1fr; margin-right: 2; }
+    BuyStockDialog #buy-fields Input { margin-bottom: 0; }
+    BuyStockDialog #buy-estimate { height: auto; color: $text-muted; }
+    BuyStockDialog .dialog-buttons { margin-top: 0; }
+    """
+
+    def __init__(self, stocks, cash, initial_symbol=None):
+        super().__init__()
+        self.stocks = {r["symbol"]: r for r in stocks}
+        self.cash = cash
+        self.initial_symbol = initial_symbol
+        self.selected = None
+        self.auto_price = None  # price we filled in, to know if the user typed their own
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(f"Buy stock    [dim]Cash available: {fmt_money(self.cash)}[/dim]", classes="dialog-title")
+            yield Input(placeholder="Search symbol, e.g. AAP", id="buy-search")
+            yield DataTable(id="buy-table", cursor_type="row", zebra_stripes=True)
+            yield Static("Select a stock above", id="buy-selected")
+            with Horizontal(id="buy-fields"):
+                with Vertical():
+                    yield Label("Shares")
+                    yield Input(placeholder="Whole number", type="integer", id="buy-shares")
+                with Vertical():
+                    yield Label("Price per share")
+                    yield Input(placeholder="Last close", id="buy-price")
+            yield Static("", id="buy-estimate")
+            yield Static("", classes="dialog-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Buy", id="ok", variant="success")
+
+    def on_mount(self) -> None:
+        self.query_one(DataTable).add_columns("Symbol", "Last Close", "Daily Change", "As Of")
+        self._fill_table("")
+        if self.initial_symbol in self.stocks:
+            table = self.query_one(DataTable)
+            table.move_cursor(row=table.get_row_index(self.initial_symbol))
+            self.query_one("#buy-shares", Input).focus()
+        else:
+            self.query_one("#buy-search", Input).focus()
+
+    def _fill_table(self, prefix) -> None:
+        table = self.query_one(DataTable)
+        table.clear()
+        prefix = prefix.strip().upper()
+        for symbol, r in self.stocks.items():
+            if not symbol.startswith(prefix):
+                continue
+            prev = r["prev_close"]
+            if prev:
+                pct = (r["latest_close"] - prev) / prev * 100
+                change = Text(f"{pct:+.2f}%", style="green" if pct >= 0 else "red", justify="right")
+            else:
+                change = right("—")
+            table.add_row(symbol, right(fmt_money(r["latest_close"])), change, str(r["latest_date"]), key=symbol)
+        if table.row_count == 0:
+            self._select(None)
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        event.stop()
+        self._select(event.row_key.value if event.row_key else None)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        event.stop()
+        self.query_one("#buy-shares", Input).focus()
+
+    def _select(self, symbol) -> None:
+        self.selected = symbol
+        label = self.query_one("#buy-selected", Static)
+        price_input = self.query_one("#buy-price", Input)
+        if symbol is None:
+            label.update("No matching stock")
+        else:
+            r = self.stocks[symbol]
+            label.update(f"Selected: {symbol} — last close {fmt_money(r['latest_close'])} on {r['latest_date']}")
+            # Use the latest close as the price unless the user typed their own.
+            if price_input.value.strip() in ("", self.auto_price):
+                self.auto_price = f"{r['latest_close']:.2f}"
+                price_input.value = self.auto_price
+        self._update_estimate()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.query_one(".dialog-error", Static).update("")
+        if event.input.id == "buy-search":
+            self._fill_table(event.value)
+        else:
+            self._update_estimate()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "buy-search":
+            self.query_one(DataTable).focus()
+        else:
+            self._submit()
+
+    def _values(self):
+        """(symbol, shares, price) or raise ValueError with a user-facing message."""
+        if self.selected is None:
+            raise ValueError("Select a stock to buy")
+        shares = self.query_one("#buy-shares", Input).value.strip()
+        if not shares.isdigit() or int(shares) <= 0:
+            raise ValueError("Shares must be a whole number greater than 0")
+        try:
+            price = parse_money(self.query_one("#buy-price", Input).value)
+        except ValueError as e:
+            raise ValueError(f"Price: {e}") from None
+        return self.selected, int(shares), price
+
+    def _update_estimate(self) -> None:
+        estimate = self.query_one("#buy-estimate", Static)
+        try:
+            _, shares, price = self._values()
+        except ValueError:
+            estimate.update("")
+            return
+        total = shares * price
+        left = self.cash - total
+        colour = "red" if left < 0 else "green"
+        estimate.update(f"Estimated total: {fmt_money(total)}    Cash after: [{colour}]{fmt_money(left)}[/]")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            self._submit()
+        else:
+            self.dismiss(None)
+
+    def _submit(self) -> None:
+        error = self.query_one(".dialog-error", Static)
+        try:
+            symbol, shares, price = self._values()
+        except ValueError as e:
+            error.update(str(e))
+            return
+        if shares * price > self.cash:
+            error.update(f"Insufficient cash: need {fmt_money(shares * price)}, have {fmt_money(self.cash)}")
+            return
+        self.dismiss({"symbol": symbol, "shares": shares, "price": price})
 
 
 class ConfirmDialog(Dialog):
