@@ -1,12 +1,13 @@
 """Reusable UI pieces shared by the screens: base screen, nav bar, tables and dialogs."""
 
+import re
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Grid, Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen, Screen
 from textual.suggester import SuggestFromList
@@ -14,9 +15,12 @@ from textual.validation import Function
 from textual.widgets import Button, DataTable, Input, Label, Select, Static
 from textual_plotext import PlotextPlot
 
+from query import DBError
+
 
 def fmt_money(value):
-    return f"${value:,.2f}"
+    """$1,234.56, or an em dash when the value is missing (some stock rows have no open price)."""
+    return "—" if value is None else f"${value:,.2f}"
 
 
 def right(text):
@@ -94,7 +98,7 @@ class AppScreen(Screen):
         self.app.logout()
 
     def action_refresh_data(self) -> None:
-        self.load_data()
+        self.safe(self.load_data)
 
     def load_data(self) -> None:
         """Override: (re)load everything the screen shows from query.py."""
@@ -102,7 +106,15 @@ class AppScreen(Screen):
     def on_screen_resume(self) -> None:
         # Runs when the screen is first shown and every time we come back to it,
         # so data changed on a child screen or dialog is always up to date.
-        self.load_data()
+        self.safe(self.load_data)
+
+    def safe(self, func, *args):
+        """Call func(*args); if the database fails, show the error instead of crashing."""
+        try:
+            return func(*args)
+        except DBError as e:
+            self.notify(str(e), title="Database error", severity="error", timeout=8)
+            return None
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +496,122 @@ class CashDialog(Dialog):
         else:
             other = self.query_one("#other", Select).value
             self.dismiss({"amount": amount, "other": other})
+
+
+SYMBOL_RE = re.compile(r"^[A-Z][A-Z.]{0,4}$")
+MAX_VOLUME = 2_147_483_647  # stocks.volume is an INTEGER
+
+
+class AddStockDataDialog(Dialog):
+    """M3: record one day of stock data (open, high, low, close, volume).
+
+    Dismisses with {"symbol", "day", "open", "high", "low", "close", "volume", "is_new"}, or None.
+    `is_new` is True when the symbol is not in `known_symbols` (the screen asks to confirm it).
+    """
+
+    DEFAULT_CSS = """
+    AddStockDataDialog > Vertical { width: 64; }
+    AddStockDataDialog Grid {
+        grid-size: 2;
+        grid-columns: 1fr 1fr;
+        grid-rows: auto;
+        grid-gutter: 0 2;
+        height: auto;
+    }
+    AddStockDataDialog Grid > Vertical { height: auto; }
+    AddStockDataDialog Grid Input { margin-bottom: 0; }
+    """
+
+    FIELDS = [("open", "Open"), ("high", "High"), ("low", "Low"), ("close", "Close")]
+
+    def __init__(self, known_symbols, symbol="", day=None):
+        super().__init__()
+        self.known_symbols = set(known_symbols)
+        self.symbol = symbol
+        self.day = day
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label("Add daily stock data", classes="dialog-title")
+            with Grid():
+                with Vertical():
+                    yield Label("Symbol")
+                    yield Input(
+                        value=self.symbol, placeholder="e.g. AAPL", id="symbol",
+                        suggester=SuggestFromList(sorted(self.known_symbols), case_sensitive=False),
+                    )
+                with Vertical():
+                    yield Label("Date")
+                    yield Input(value=self.day.isoformat() if self.day else "", placeholder="YYYY-MM-DD", id="day")
+                for field, label in self.FIELDS:
+                    with Vertical():
+                        yield Label(label)
+                        yield Input(placeholder="0.00", id=field)
+                with Vertical():
+                    yield Label("Volume")
+                    yield Input(placeholder="shares traded", type="integer", id="volume")
+            yield Static("", classes="dialog-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Save", id="ok", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#open" if self.symbol else "#symbol", Input).focus()
+
+    def on_input_submitted(self) -> None:
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            self._submit()
+        else:
+            self.dismiss(None)
+
+    def _value(self, widget_id):
+        return self.query_one(f"#{widget_id}", Input).value.strip()
+
+    def _submit(self) -> None:
+        try:
+            data = self._validate()
+        except ValueError as e:
+            self.query_one(".dialog-error", Static).update(str(e))
+            return
+        self.dismiss(data)
+
+    def _validate(self):
+        symbol = self._value("symbol").upper()
+        if not SYMBOL_RE.match(symbol):
+            raise ValueError("Symbol: 1–5 letters (a dot is allowed, e.g. BRK.B)")
+        try:
+            day = date.fromisoformat(self._value("day"))
+        except ValueError:
+            raise ValueError("Date must look like 2018-02-08") from None
+        if day > date.today():
+            raise ValueError("Date can't be in the future")
+        if day.weekday() >= 5:
+            raise ValueError("Markets are closed on weekends")
+
+        prices = {}
+        for field, label in self.FIELDS:
+            try:
+                prices[field] = Decimal(self._value(field).replace(",", "").lstrip("$"))
+            except InvalidOperation:
+                raise ValueError(f"{label}: enter a price, e.g. 159.54") from None
+            if prices[field] <= 0:
+                raise ValueError(f"{label} must be greater than 0")
+        if prices["low"] > min(prices["open"], prices["close"]):
+            raise ValueError("Low can't be above the open or close")
+        if prices["high"] < max(prices["open"], prices["close"]):
+            raise ValueError("High can't be below the open or close")
+
+        volume = self._value("volume")
+        if not volume.isdigit() or int(volume) > MAX_VOLUME:
+            raise ValueError("Volume must be a whole number (0 or more)")
+
+        return {
+            "symbol": symbol, "day": day, **prices, "volume": int(volume),
+            "is_new": symbol not in self.known_symbols,
+        }
 
 
 class ConfirmDialog(Dialog):

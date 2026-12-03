@@ -2,23 +2,27 @@
 
 Screens import functions from this module and never run SQL themselves.
 
-For now every function works on SIMULATED in-memory data, so the UI can be built
-without the database. To move to the real database, replace each function body with
-SQL run through get_connection(). Keep the same arguments and the same returned dict
-shapes (psycopg's dict_row gives dicts like these), and the screens will not need to
-change.
+Stock data (S6, S8 and every price lookup) comes from the real `stocks` table:
+    stocks(symbol, timestamp, open, high, low, close, volume), PRIMARY KEY (symbol, timestamp)
+
+Users, portfolios, transactions and statistics are still SIMULATED in memory (marked below).
+To move one of them to the real database, replace the function body with SQL run through
+get_connection(), keeping the same arguments and returned dict shapes.
 
 Simulated login: username "demo", password "demo1234".
 """
 
+import functools
 import math
 import random
 import statistics
+import threading
 import time
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 import psycopg
+from psycopg.rows import dict_row
 
 DB_CONFIG = {
     "host": "localhost",
@@ -26,28 +30,66 @@ DB_CONFIG = {
     "dbname": "postgres",
     "user": "postgres",
     "password": "postgres",
+    "connect_timeout": 5,
 }
 
 
+class DBError(Exception):
+    """Raised by query functions when the database can't be reached or a query fails."""
+
+
+_conn = None
+_conn_lock = threading.Lock()
+
+
 def get_connection():
-    """Open a connection to the PostgreSQL database (through the SSH tunnel)."""
-    return psycopg.connect(**DB_CONFIG)
+    """Shared connection to PostgreSQL (through the SSH tunnel), reopened if it was lost.
+
+    Autocommit is on, so each read sees the latest data. Writes that change several rows
+    wrap themselves in `with conn.transaction():`.
+    """
+    global _conn
+    with _conn_lock:
+        if _conn is None or _conn.closed or _conn.broken:
+            _conn = psycopg.connect(**DB_CONFIG, autocommit=True, row_factory=dict_row)
+        return _conn
+
+
+def _db(func):
+    """Turn psycopg errors into DBError with a readable message."""
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except psycopg.OperationalError as e:
+            raise DBError(
+                "Can't reach the database. Is the VM on and the tunnel open (gcon, gcdb)?"
+            ) from e
+        except psycopg.Error as e:
+            raise DBError(f"Database error: {e}") from e
+
+    return wrapper
 
 
 # ---------------------------------------------------------------------------
-# Simulated data (remove once real queries are in place)
+# SIMULATED data for users, portfolios, transactions and statistics
+# (remove once their real queries are in place)
 # ---------------------------------------------------------------------------
 
 _users = {
     "demo": {"user_id": 1, "username": "demo", "password": "demo1234"},
 }
 
-_LAST_DAY = date(2018, 2, 7)
-_FIVE_YEARS_AGO = date(2013, 2, 8)
+# Only the simulated statistics use this fake price history; everything else reads `stocks`.
+_SIM_LAST_DAY = date(2018, 2, 7)
+_SIM_FIRST_DAY = date(2013, 2, 8)
+_SIM_MARKET = ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "JNJ", "XOM"]
 
-_final_close = {  # symbol -> close on _LAST_DAY; history is generated backwards from it
-    "AAPL": 159.54, "MSFT": 89.61, "GOOGL": 1055.41, "AMZN": 1416.78,
-    "NVDA": 217.52, "JNJ": 134.20, "XOM": 78.75,
+# Prices the seeded "buy" transactions happened at (2018-01-04).
+_SEED_BUY_PRICES = {
+    "AAPL": Decimal("173.03"), "MSFT": Decimal("87.11"), "GOOGL": Decimal("1086.40"),
+    "JNJ": Decimal("140.00"), "XOM": Decimal("88.35"),
 }
 
 _portfolios = {
@@ -81,34 +123,28 @@ def _weekdays(start, end):
 
 
 def _make_history(symbol):
-    """Deterministic random walk ending at the symbol's final close."""
+    """Deterministic fake random walk (used only by the simulated statistics)."""
     rng = random.Random(symbol)
-    days = list(_weekdays(_FIVE_YEARS_AGO, _LAST_DAY))
+    days = list(_weekdays(_SIM_FIRST_DAY, _SIM_LAST_DAY))
     drift, vol = rng.uniform(-0.0002, 0.0008), rng.uniform(0.010, 0.022)
     closes = [1.0]
     for _ in days[1:]:
         closes.append(closes[-1] * math.exp(rng.gauss(drift, vol)))
-    scale = _final_close[symbol] / closes[-1]
+    scale = 100 / closes[-1]
     rows = []
-    for i, (d, c) in enumerate(zip(days, closes)):
+    for d, c in zip(days, closes):
         close = c * scale
-        open_ = close * math.exp(rng.gauss(0, vol / 2))
-        high = max(open_, close) * (1 + abs(rng.gauss(0, vol / 2)))
-        low = min(open_, close) * (1 - abs(rng.gauss(0, vol / 2)))
-        rows.append({
-            "date": d, "open": _money(open_), "high": _money(high), "low": _money(low),
-            "close": _money(close), "volume": int(rng.uniform(5e6, 6e7)),
-            # Pretend the last AAPL day was entered by a user, to show the Source column.
-            "source": "user" if symbol == "AAPL" and i == len(days) - 1 else "historic",
-        })
+        rows.append({"date": d, "close": close})
     return rows
 
 
-_history = {s: _make_history(s) for s in _final_close}
+_sim_history = {}
 
 
-def _close_on(symbol, day):
-    return next(r["close"] for r in reversed(_history[symbol]) if r["date"] <= day)
+def _sim_rows(symbol, start, end):
+    if symbol not in _sim_history:
+        _sim_history[symbol] = _make_history(symbol)
+    return [r for r in _sim_history[symbol] if start <= r["date"] <= end]
 
 
 def _record(portfolio_id, kind, amount, symbol=None, shares=None, when=None):
@@ -126,10 +162,9 @@ def _record(portfolio_id, kind, amount, symbol=None, shares=None, when=None):
 
 def _seed_transactions():
     """Create a deposit + buys that lead to the starting cash and holdings above."""
-    buy_day = date(2018, 1, 4)
     for pid, holdings in _holdings.items():
         p = _portfolios[pid]
-        costs = {s: _close_on(s, buy_day) * n for s, n in holdings.items()}
+        costs = {s: _SEED_BUY_PRICES[s] * n for s, n in holdings.items()}
         final_cash = p["cash"]
         p["cash"] = final_cash + sum(costs.values())
         _record(pid, "DEPOSIT", p["cash"], when=datetime(2018, 1, 3, 9, 30))
@@ -224,13 +259,14 @@ def get_holdings(portfolio_id):
     """Holdings of a portfolio, valued at each stock's latest close."""
     rows = []
     for symbol, shares in sorted(_holdings.get(portfolio_id, {}).items()):
-        latest = get_latest_price(symbol)
+        latest = get_latest_price(symbol)  # real query
+        close = _money(latest["close"])
         rows.append({
             "symbol": symbol,
             "shares": shares,
-            "last_close": latest["close"],
+            "last_close": close,
             "close_date": latest["date"],
-            "market_value": latest["close"] * shares,
+            "market_value": close * shares,
         })
     return rows
 
@@ -340,37 +376,113 @@ def sell_stock(user_id, portfolio_id, symbol, shares, price):
 
 
 # ---------------------------------------------------------------------------
-# Stocks: prices, history, prediction
+# Stocks (REAL queries on the `stocks` table): S6 browser, S8 detail, prices
 # ---------------------------------------------------------------------------
 
+@_db
 def get_stock_symbols():
-    """Every symbol in the unified stock data."""
-    return sorted(_history)
+    """Every symbol in the stocks table."""
+    rows = get_connection().execute("SELECT DISTINCT symbol FROM stocks ORDER BY symbol").fetchall()
+    return [r["symbol"] for r in rows]
 
 
+@_db
+def search_stocks(prefix=""):
+    """S6 list: each symbol starting with `prefix`, with its latest close, change and row count."""
+    return get_connection().execute(
+        """
+        SELECT c.symbol, c.latest_date, s.close AS latest_close, p.close AS prev_close,
+               c.data_points
+        FROM (SELECT symbol, MAX(timestamp) AS latest_date, COUNT(*) AS data_points
+              FROM stocks
+              WHERE symbol ILIKE %s
+              GROUP BY symbol) AS c
+        JOIN stocks AS s ON s.symbol = c.symbol AND s.timestamp = c.latest_date
+        LEFT JOIN LATERAL (SELECT close FROM stocks
+                           WHERE symbol = c.symbol AND timestamp < c.latest_date
+                           ORDER BY timestamp DESC LIMIT 1) AS p ON TRUE
+        ORDER BY c.symbol
+        """,
+        (prefix.replace("%", "").replace("_", r"\_") + "%",),
+    ).fetchall()
+
+
+@_db
 def get_latest_date():
-    """Most recent date in the unified stock data (end of the preset intervals)."""
-    return max(rows[-1]["date"] for rows in _history.values())
+    """Most recent date in the stocks table (end of the preset intervals)."""
+    return get_connection().execute("SELECT MAX(timestamp) AS d FROM stocks").fetchone()["d"]
 
 
+@_db
 def get_earliest_date(symbol=None):
-    """Oldest date in the unified stock data (for one symbol, or for all)."""
-    if symbol is not None:
-        return _history[symbol][0]["date"]
-    return min(rows[0]["date"] for rows in _history.values())
+    """Oldest date in the stocks table, for one symbol or for all."""
+    if symbol is None:
+        row = get_connection().execute("SELECT MIN(timestamp) AS d FROM stocks").fetchone()
+    else:
+        row = get_connection().execute(
+            "SELECT MIN(timestamp) AS d FROM stocks WHERE symbol = %s", (symbol,)
+        ).fetchone()
+    return row["d"]
 
 
+@_db
 def get_latest_price(symbol):
     """{"close", "date", "prev_close"} for a symbol, or None if the symbol is unknown."""
-    rows = _history.get(symbol)
+    rows = get_connection().execute(
+        "SELECT timestamp, close FROM stocks WHERE symbol = %s ORDER BY timestamp DESC LIMIT 2",
+        (symbol,),
+    ).fetchall()
     if not rows:
         return None
-    return {"close": rows[-1]["close"], "date": rows[-1]["date"], "prev_close": rows[-2]["close"]}
+    return {
+        "close": rows[0]["close"],
+        "date": rows[0]["timestamp"],
+        "prev_close": rows[1]["close"] if len(rows) > 1 else None,
+    }
 
 
+@_db
 def get_stock_history(symbol, start, end):
-    """Daily rows (date, open, high, low, close, volume, source) between start and end, oldest first."""
-    return [r for r in _history.get(symbol, []) if start <= r["date"] <= end]
+    """Daily rows (date, open, high, low, close, volume) between start and end, oldest first."""
+    return get_connection().execute(
+        """
+        SELECT timestamp AS date, open, high, low, close, volume
+        FROM stocks
+        WHERE symbol = %s AND timestamp BETWEEN %s AND %s
+        ORDER BY timestamp
+        """,
+        (symbol, start, end),
+    ).fetchall()
+
+
+@_db
+def stock_day_exists(symbol, day):
+    """True if the stocks table already has a row for (symbol, day)."""
+    row = get_connection().execute(
+        "SELECT 1 FROM stocks WHERE symbol = %s AND timestamp = %s", (symbol, day)
+    ).fetchone()
+    return row is not None
+
+
+@_db
+def add_stock_data(symbol, day, open_, high, low, close, volume, overwrite=False):
+    """Record one day of stock data. With overwrite=True an existing row for that day is replaced."""
+    conflict = (
+        "DO UPDATE SET open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, "
+        "close = EXCLUDED.close, volume = EXCLUDED.volume"
+        if overwrite else "DO NOTHING"
+    )
+    cur = get_connection().execute(
+        f"""
+        INSERT INTO stocks (symbol, timestamp, open, high, low, close, volume)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (symbol, timestamp) {conflict}
+        """,
+        (symbol, day, open_, high, low, close, volume),
+    )
+    if cur.rowcount == 0:
+        raise ValueError(f"{symbol} already has data for {day}")
+    return True
 
 
 PREDICTION_METHODS = {
@@ -378,36 +490,66 @@ PREDICTION_METHODS = {
     "drift": "Recent drift (3-month average return)",
 }
 
+# Fits ln(close) against the trading-day index over the last year, then extends the line over
+# the next N weekdays. "drift" instead uses the average daily log return of the last 63 days,
+# starting from the last close. The 95% band widens with the square root of the days ahead
+# (and is never narrower than the regression's typical error, for the linear method).
+_PREDICT_SQL = """
+WITH recent AS (
+    SELECT timestamp, ln(close) AS y
+    FROM stocks
+    WHERE symbol = %(symbol)s AND close > 0
+    ORDER BY timestamp DESC
+    LIMIT 252
+), pts AS (
+    SELECT timestamp, y,
+           ROW_NUMBER() OVER (ORDER BY timestamp) - 1 AS x,
+           y - LAG(y) OVER (ORDER BY timestamp) AS r
+    FROM recent
+), base AS (
+    SELECT COUNT(*) AS n,
+           MAX(timestamp) AS last_day,
+           STDDEV_SAMP(r) AS vol,
+           REGR_SLOPE(y, x) AS lin_slope,
+           REGR_INTERCEPT(y, x) AS lin_intercept,
+           AVG(r) FILTER (WHERE x > (SELECT MAX(x) - 63 FROM pts)) AS drift,
+           (ARRAY_AGG(y ORDER BY x DESC))[1] AS last_y
+    FROM pts
+), fit AS (
+    SELECT n, last_day, vol,
+           CASE WHEN %(method)s = 'drift' THEN drift ELSE lin_slope END AS slope,
+           CASE WHEN %(method)s = 'drift' THEN last_y - drift * (n - 1) ELSE lin_intercept END AS intercept
+    FROM base
+    WHERE n >= 3
+), resid AS (
+    SELECT CASE WHEN %(method)s = 'drift' THEN 0  -- drift's band comes from volatility alone
+                ELSE SQRT(AVG(POWER(p.y - (f.intercept + f.slope * p.x), 2))) END AS sigma
+    FROM pts AS p CROSS JOIN fit AS f
+), future AS (
+    SELECT d::date AS day, ROW_NUMBER() OVER (ORDER BY d) AS k
+    FROM fit,
+         generate_series(fit.last_day + 1, fit.last_day + %(days)s * 2 + 7, INTERVAL '1 day') AS d
+    WHERE EXTRACT(ISODOW FROM d) < 6
+)
+SELECT u.day AS date,
+       EXP(f.intercept + f.slope * (f.n - 1 + u.k)) AS predicted,
+       EXP(f.intercept + f.slope * (f.n - 1 + u.k) - 1.96 * GREATEST(r.sigma, f.vol * SQRT(u.k))) AS low,
+       EXP(f.intercept + f.slope * (f.n - 1 + u.k) + 1.96 * GREATEST(r.sigma, f.vol * SQRT(u.k))) AS high
+FROM future AS u CROSS JOIN fit AS f CROSS JOIN resid AS r
+WHERE u.k <= %(days)s
+ORDER BY u.day
+"""
 
+
+@_db
 def predict_prices(symbol, trading_days, method="linear"):
-    """Predicted closes for the next trading days: [{"date", "predicted", "low", "high"}]."""
-    time.sleep(0.3)  # simulate work
-    closes = [float(r["close"]) for r in _history[symbol][-252:]]
-    logs = [math.log(c) for c in closes]
-    n = len(logs)
-    if method == "drift":
-        rets = [b - a for a, b in zip(logs[-64:], logs[-63:])]
-        slope, intercept = statistics.mean(rets), logs[-1] - statistics.mean(rets) * (n - 1)
-    else:
-        slope, intercept = statistics.linear_regression(range(n), logs)
-    resid = statistics.stdev(y - (intercept + slope * x) for x, y in enumerate(logs))
-    daily_vol = statistics.stdev(b - a for a, b in zip(logs, logs[1:]))
+    """Predicted closes for the next trading days: [{"date", "predicted", "low", "high"}].
 
-    rows, d, k = [], _history[symbol][-1]["date"], 0
-    while k < trading_days:
-        d += timedelta(days=1)
-        if d.weekday() >= 5:
-            continue
-        k += 1
-        mid = intercept + slope * (n - 1 + k)
-        band = max(resid, daily_vol * math.sqrt(k))
-        rows.append({
-            "date": d,
-            "predicted": _money(math.exp(mid)),
-            "low": _money(math.exp(mid - 1.96 * band)),
-            "high": _money(math.exp(mid + 1.96 * band)),
-        })
-    return rows
+    Computed in the database (see _PREDICT_SQL). Empty if the symbol has too little data.
+    """
+    return get_connection().execute(
+        _PREDICT_SQL, {"symbol": symbol, "days": trading_days, "method": method}
+    ).fetchall()
 
 
 # ---------------------------------------------------------------------------
@@ -415,12 +557,12 @@ def predict_prices(symbol, trading_days, method="linear"):
 # ---------------------------------------------------------------------------
 
 def _daily_returns(symbol, start, end):
-    rows = get_stock_history(symbol, start, end)
-    return {b["date"]: float(b["close"]) / float(a["close"]) - 1 for a, b in zip(rows, rows[1:])}
+    rows = _sim_rows(symbol, start, end)
+    return {b["date"]: b["close"] / a["close"] - 1 for a, b in zip(rows, rows[1:])}
 
 
 def get_statistics(user_id, subject_type, subject_id, start, end, force=False):
-    """Statistics of a portfolio (or, later, a stock list) over [start, end].
+    """SIMULATED statistics of a portfolio (or, later, a stock list) over [start, end].
 
     Returns {"name", "computed_at", "cached", "symbols", "stocks": [...], "covariance": {(a, b): v},
     "correlation": {(a, b): v}}. Uses the cache unless force=True.
@@ -436,7 +578,7 @@ def get_statistics(user_id, subject_type, subject_id, start, end, force=False):
     time.sleep(0.5)  # simulate a slow in-database computation
     holdings = _holdings.get(subject_id, {})
     symbols = sorted(holdings)
-    returns = {s: _daily_returns(s, start, end) for s in _history}
+    returns = {s: _daily_returns(s, start, end) for s in set(_SIM_MARKET) | set(symbols)}
     days = sorted(set().union(*(r.keys() for r in returns.values())))
     if len(days) < 2:
         raise ValueError("Not enough data in this interval (need at least 2 trading days)")
@@ -445,7 +587,7 @@ def get_statistics(user_id, subject_type, subject_id, start, end, force=False):
 
     stocks = []
     for s in symbols:
-        closes = [float(r["close"]) for r in get_stock_history(s, start, end)]
+        closes = [r["close"] for r in _sim_rows(s, start, end)]
         r_s = [returns[s][d] for d in days]
         mean, std = statistics.mean(closes), statistics.stdev(closes)
         stocks.append({

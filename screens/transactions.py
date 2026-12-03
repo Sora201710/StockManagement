@@ -56,7 +56,7 @@ class TransactionsScreen(AppScreen):
         with Horizontal(id="txn-body"):
             with Vertical(id="trade-form"):
                 yield Label("Symbol")
-                yield SymbolInput(query.get_stock_symbols(), id="symbol")
+                yield SymbolInput(self.safe(query.get_stock_symbols) or [], id="symbol")
                 yield Static("Enter a symbol to see its last close", id="symbol-info")
                 yield Label("Shares")
                 yield Input(placeholder="Whole number", type="integer", id="shares")
@@ -135,12 +135,14 @@ class TransactionsScreen(AppScreen):
             raw = self.query_one("#symbol", SymbolInput).value.strip()
             info.update("Unknown symbol" if raw else "Enter a symbol to see its last close")
             return
-        latest = query.get_latest_price(symbol)
+        latest = self.safe(query.get_latest_price, symbol)
+        if latest is None:
+            return
         info.update(f"Last close {fmt_money(latest['close'])} on {latest['date']}")
         # Fill the price with the latest close unless the user typed their own price.
-        if price_input.value.strip() in ("", str(self.auto_price)):
-            self.auto_price = latest["close"]
-            price_input.value = str(latest["close"])
+        if price_input.value.strip() in ("", self.auto_price):
+            self.auto_price = f"{latest['close']:.2f}"
+            price_input.value = self.auto_price
 
     def _form_values(self, show_errors):
         """(symbol, shares, price) if the form is valid, else None (optionally showing the error)."""

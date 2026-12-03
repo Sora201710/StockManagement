@@ -8,6 +8,7 @@ from textual.widgets import Button, Footer, Static
 import query
 from components import AppScreen, NavBar, fmt_money
 from screens.portfolios import PortfoliosScreen
+from screens.stocks import StockBrowserScreen
 
 
 class HomeScreen(AppScreen):
@@ -71,5 +72,7 @@ class HomeScreen(AppScreen):
                 self.app.push_screen(PortfoliosScreen())
             case "logout":
                 self.app.logout()
-            case "lists" | "friends" | "stocks":
+            case "stocks":
+                self.app.push_screen(StockBrowserScreen())
+            case "lists" | "friends":
                 self.notify("Not built yet", severity="warning")
