@@ -114,7 +114,7 @@ asks for.
 - **Refresh on return:** when a modal or child screen closes, the parent re-queries its data (use the
   `on_screen_resume` handler or the modal's dismiss callback). Example: the cash balance is updated after
   a trade.
-- **Money and quantities:** money is stored as `NUMERIC(14,2)` and shown as `$12,345.67`. Share counts
+- **Money and quantities:** money is stored in whole cents (`INT`) and shown as `$12,345.67`. Share counts
   are positive integers (**Decision:** no fractional shares).
 - **"Present market value"** of a stock is `shares × latest close` in the unified stock data (see 7.4).
   The screen shows the date of that close, e.g. "as of 2018-02-07".
@@ -131,8 +131,7 @@ asks for.
 | Component | Description | Used by |
 |---|---|---|
 | `NavBar` | Back button + screen title + logged-in username | All screens after login |
-| `IntervalPicker` | Preset buttons **1W / 1M / 3M (quarter) / 1Y / 5Y / All**, plus optional custom `Start`/`End` date inputs (`YYYY-MM-DD`). Emits an `IntervalChanged(start, end)` message. | S7, S8 |
-| `HorizonPicker` | Prediction horizon presets **1W / 1M / 3M / 6M / 1Y**, plus a custom "N trading days" input | S8 |
+| `IntervalPicker` | `Start`/`End` date inputs (`YYYY-MM-DD`) and an **Apply** button, with the range the data covers as a hint. Emits `IntervalPicker.Changed(start, end)` only when a valid range is applied. | S7, S8 |
 | `HoldingsTable` | `DataTable` with columns Symbol, Shares, Last Close, Close Date, Market Value, % of Total. Selecting a row and pressing `enter` opens S8 for that symbol. | S4, S10 |
 | `PriceChart` | `PlotextPlot` wrapper: draws close price against date and can add a second series for predictions | S8, (optional) S2 |
 | `VisibilityBadge` | Coloured tag: `PRIVATE` / `SHARED` / `PUBLIC` | S9, S10, S13 |
@@ -166,7 +165,7 @@ Each screen below lists: **Purpose**, **Layout/Widgets**, **Features & Actions**
 - `enter` in the password field triggers Login.
 
 **Validation & Rules**
-- Username: 3–30 characters, `[A-Za-z0-9_]`, unique **case-insensitively** (`UNIQUE (lower(username))`).
+- Username: 3–30 characters, `[A-Za-z0-9_]`, unique and **case-sensitive** (`alice` and `Alice` are different users; usernames are matched exactly).
 - Password: at least 8 characters.
 - Error messages: "Username already exists", "Invalid username or password" (one generic message, so the
   app does not reveal which accounts exist), "Fields cannot be empty".
@@ -232,7 +231,8 @@ trading, statistics and per-stock charts.
   - **Total market value** = cash + holdings
   - "Prices as of *date*"
 - `HoldingsTable` listing each holding with its present market value
-- Buttons: **Deposit**, **Withdraw**, **Transfer**, **Buy / Sell & History** (→ S5),
+- Buttons: **Deposit**, **Withdraw**, **Transfer**, **Buy Stock**, **Sell Stock** (only the portfolio's own
+  stocks, at most the shares held), **Transactions** (→ S5),
   **Statistics** (→ S7), **View Stock** (→ S8 for the selected row)
 
 **Features & Actions**
@@ -284,8 +284,8 @@ and cash movements).
 - Shares must be an integer > 0. Price must be > 0.
 - **Buy:** fails with "Insufficient cash: need $X, have $Y" if `shares × price > cash`.
 - **Sell:** fails with "You only hold N shares of SYM" if `shares > held`.
-- These checks are also enforced in the database (`CHECK (cash >= 0)` on P.1, `CHECK (number of shares > 0)` on P.3) and with
-  `SELECT … FOR UPDATE`, so the UI is not the only safeguard.
+- These checks are also enforced in the database (`CHECK (cash >= 0)` on P.1, `CHECK (number of shares > 0)` on P.3), so the UI is not the only safeguard: if another
+  action changed the cash or shares in the meantime, the `UPDATE` is refused and nothing is changed.
 
 ---
 
@@ -301,10 +301,10 @@ and cash movements).
   *(optional)* **Fetch Latest Online**
 
 **Features & Actions**
-- Search updates the table as you type, using server-side `ILIKE 'abc%'`.
+- Search updates the table as you type, using `LIKE 'ABC%'` (the typed text is turned into capitals first, as symbols are stored in capitals).
 - `enter` on a row opens S8 for that symbol.
-- **Add Daily Data** → M3. After saving, the row refreshes, and cached statistics that cover that symbol
-  and date are invalidated (see 7.5).
+- **Add Daily Data** → M3. After saving, the row refreshes, and the materialized views that cache the
+  statistics are refreshed in the same transaction (see 7.5).
 - The table reads the **Stock** table, which holds both the historic and the added data, so new rows show up immediately.
 
 ---
@@ -318,32 +318,35 @@ and cash movements).
 
 **Layout/Widgets**
 - `NavBar` titled "Statistics — *name*"
-- `IntervalPicker` (default: 1Y)
+- `IntervalPicker` (nothing is computed until a range is applied)
 - **Per-stock table:** Symbol, Shares, Mean Close, Std Dev, **Coefficient of Variation** (σ/μ of close),
   **Beta** (vs. market), # Observations
 - **Matrix view:** a `DataTable` with symbols as both rows and columns, and a toggle between
-  **Correlation** and **Covariance** of daily returns. Cells are colour-coded (strong positive = red,
-  strong negative = green).
-- Status line: "Computed at *timestamp* (cached)" or "Freshly computed"
-- Buttons: **Compute / Refresh**, **Force Recompute** (ignores the cache)
+  **Correlation** and **Covariance** of daily returns. Every cell is coloured by its correlation
+  (positive = red, negative = green; bold when |r| ≥ 0.6, dim when |r| < 0.3), the diagonal included.
+- Status line: "Read at *timestamp* (from materialized views)", or "(views just refreshed)"
+- Buttons: **Compute**, **Refresh Cache** (refreshes the materialized views, then computes)
 
 **Features & Actions**
-- Changing the interval loads the cached result if it is valid. Otherwise it computes in the DB, stores
-  the result in the cache, and displays it.
+- Changing the interval reads the statistics for that interval from the materialized views (7.5).
 - The computation runs in a Textual **worker** (`@work(thread=True)`), so the UI stays responsive and
   shows a `LoadingIndicator`.
 - With a single stock, the matrix is just `[1.0]` plus a note saying so. With zero stocks, the screen shows
   an empty state.
 
-**Computation (all in SQL)**
-- Daily return: `close / LAG(close) OVER (PARTITION BY symbol ORDER BY day) - 1`.
-- **COV** = `stddev_samp(close) / avg(close)` over the interval.
+**Computation (statistics in SQL, final divisions in Python)**
+- Daily return: close ÷ the stock's previous close − 1, cached in the `stock_daily_returns` view (7.5).
+- The database computes the statistics over the cached rows of the interval with the aggregates
+  `AVG`, `STDDEV_SAMP`, `VAR_SAMP`, `COVAR_SAMP` and `CORR`, grouped per stock (`CLOSE_STATS`,
+  `MARKET_STATS`) or per pair of stocks (`PAIR_STATS`, a self-join on day). Python only divides
+  (COV = std dev ÷ mean, Beta = Cov(r, m) ÷ Var(m)).
+- **COV** = sample standard deviation of the close ÷ mean close over the interval.
 - **Market return** — **Decision:** the dataset has no index series, so the "market" is the
   **equal-weighted average daily return of all stocks** in the unified data for each day. This is
   computed by a view over **Stock** (see 7.4).
-- **Beta** = `covar_samp(r_stock, r_market) / var_samp(r_market)`, joined on day.
-- **Covariance / correlation matrix** = self-join of the daily returns of the subject's symbols on day,
-  using `covar_samp` / `corr` grouped by `(sym_a, sym_b)`.
+- **Beta** = least-squares slope of the stock's daily return against the market's, joined on day.
+- **Covariance / correlation matrix** = sample covariance and correlation of the daily returns of each
+  pair of the subject's symbols, over the days both have a return.
 
 **Validation & Rules**
 - Access: a portfolio is visible only to its owner. A stock list is visible if the user is its creator, it
@@ -363,33 +366,27 @@ from a portfolio holding, a stock-list item, or the stock browser.
 - `TabbedContent` with two tabs:
 
 **Tab "History"**
-- `IntervalPicker` — 1W / 1M / 3M / 1Y / 5Y / All / custom
-- `PriceChart` of **close price vs. date** for the interval
+- `IntervalPicker` — From / To dates and **Apply**
+- `PriceChart` of **close price vs. date** for the interval, shown only after a range is applied
 - `DataTable` of daily rows: Date, Open, High, Low, Close, Volume
 - Summary over the interval: min, max, % change, average volume
 
 **Tab "Prediction"**
-- `HorizonPicker` — how far into the future to predict (default: 1M)
-- *(Optional)* `Select` for the prediction method
-- `PriceChart` that shows the last N days of actual closes as one series and the **predicted closes** as a
-  second series in a different colour. If the method supports it, a confidence band is drawn as dotted
-  upper and lower series.
+- "Predict the next [X] trading days" input with a **Predict** button (default 63, 1–252)
+- `PriceChart` that shows recent actual closes as one series and the **predicted closes** as a second
+  series in a different colour (the trend only, no band).
 - `DataTable` of predicted (Date, Predicted Close) rows
 - Notice: "For academic purposes only — not investment advice."
 
 **Features & Actions**
 - Every query reads the **Stock** table, so the history includes added daily data.
-- The prediction runs in a worker. It is recomputed when the horizon changes or new data exists for the
-  symbol.
+- The prediction runs in a worker, each time the screen is opened or refreshed.
 
 **Prediction tool (S8 backend)**
-- **Default method — linear trend regression in SQL:** over a training window (default: the last
-  1 year of data), compute `regr_slope(ln(close), day_index)` and `regr_intercept(...)` in PostgreSQL,
-  then extrapolate over the next N **trading days** (weekends skipped). Doing this in the DB keeps the
-  focus on database integration.
-- *(Optional)* methods behind the same `Predictor` interface: moving-average drift, or exponential
-  smoothing / ARIMA via `statsmodels`.
-- Predicted dates are generated with `generate_series` and weekends are filtered out.
+- **Simple linear regression:** SQL fetches the last 63 closes (about 3 months); Python fits the
+  least-squares line close = intercept + slope × day number and extends it over the next X **trading
+  days** (weekends skipped).
+- Predicted dates are generated in Python, skipping weekends.
 
 **Validation & Rules**
 - The custom interval must be valid (start < end). An empty interval shows "No data in this range".
@@ -437,7 +434,8 @@ reach statistics and reviews from here.
 - `NavBar` titled with the list name, the creator's username, and a `VisibilityBadge`
 - `HoldingsTable` of items (Symbol, Shares, Last Close, Market Value), with the total market value
 - **Owner-only controls:**
-  - **Add Stock** (→ M4), **Edit Shares** (→ M4 prefilled), **Remove Stock** (confirm)
+  - **Add Stock** (→ `AddListStockDialog`: the Buy Stock search and table, without price or cash),
+    **Edit Shares** (→ M4 prefilled), **Remove Stock** (confirm)
   - **Visibility:** a `Switch` "Public". When toggled, the badge updates.
   - **Share with Friend** (→ M5), plus a panel "Shared with:" listing friends, each with **Unshare**
   - **Rename**, **Delete List**
@@ -479,11 +477,11 @@ reach statistics and reviews from here.
 
 **Validation & Rules**
 - One review per (user, list), enforced on **Review** with a `UNIQUE (author, holding_id)` constraint (FD `author, holding_id ⇒ review_id`).
-- Review text: 1–4000 characters (`CHECK (char_length(content) BETWEEN 1 AND 4000)`), with a live character
+- Review text: 1–4000 characters (`VARCHAR(4000)` and `CHECK (length(content) >= 1)`), with a live character
   counter in M6.
 - A user can review only a list that is accessible to them. **Decision:** creators may also review their
   own lists, since the requirement allows any user with access.
-- An edit updates `updated_at`. The card then shows "(edited)".
+- An edit sets `updated_date` and `updated_time`. The card then shows "(edited)".
 
 ---
 
@@ -565,7 +563,7 @@ When **A** sends a request to **B**:
    Incoming tab." (**Decision:** we do not auto-accept.)
 5. **Cooldown:** if B **rejected** A's request, or B **removed** A as a friend, less than **5 minutes** ago
    → "You can send a new request to *B* in m:ss."
-   - Checked with U.2's `timestamp`: `now() - timestamp < interval '5 minutes'`.
+   - Checked in the app from U.2's `changed_date` and `changed_time` (when the status last changed).
    - **Decision:** after a **rejection**, only the rejected user (A) waits; the row (A, B) is `rejected`.
      After a **removal**, U.2 doesn't record who removed whom, so both users wait 5 minutes (any U.2 row
      between them with `Status = removed`).
@@ -641,14 +639,21 @@ WHERE r.holding_id = :L
 
 ### 7.5 Statistics caching
 
-- **Statistics cache** `(holding_id, start date, end date ⇒ statistics, computed at)` stores the per-stock
-  COV/Beta and the matrix. A portfolio's statistics use its holding's `holding_id`.
-- **Invalidation:**
-  - Changing the holdings of a portfolio, or the items of a list, deletes that subject's cache rows. This
-    is done in the same transaction as the trade or edit.
-  - Inserting new **Stock** rows for (symbol, date) deletes cache rows whose interval contains the date and
-    whose subject contains the symbol.
-- S7 displays `computed_at` so the user knows the data comes from the cache.
+- The daily returns the statistics need are cached in the database, in two **materialized views**
+  (query results stored in the database; SCHEMA.md lists them). There is no other cache: the app keeps nothing in memory.
+  - `stock_daily_returns`: every stock's daily return.
+  - `market_daily_returns`: the market's daily return (average of all stocks), for Beta.
+- Because the users pick any interval, the views can't store one row per interval. Each request adds up
+  the cached rows of its interval in SQL (counts and sums per stock, and per pair of stocks for the
+  matrix), and Python turns the totals into mean, standard deviation, COV, Beta, covariance and
+  correlation. Nothing is recomputed from **Stock**.
+- The covariance/correlation matrix needs every pair of stocks (about 500 × 500 × 1,250 days), too many
+  to store, so it is added up from the cached returns in `stock_daily_returns` for the subject's stocks.
+- The views cache prices only. Shares are read from **P.3** at request time, so trading or editing a list
+  needs no refresh.
+- **Refreshing:** adding daily stock data refreshes the two views, in order, in the same transaction as
+  the insert, so they never lag behind **Stock**. S7's **Refresh Cache** button refreshes them on demand.
+- Results match computing directly from **Stock** (checked by `test-connection.py`).
 
 ### 7.6 Portfolio cash and value
 
@@ -674,15 +679,14 @@ and the rule references in Section 7.
 | ID | Relation | Attributes | Functional dependency / key | Used by |
 |---|---|---|---|---|
 | U.1 | User | `Username`, `Password` (salted hash) | `Username ⇒ Password` | S1 |
-| U.2 | Friend request / friendship | `Sender`, `Receiver`, `Status` (requesting / accepted / rejected / removed), `timestamp` | `Sender, Receiver ⇒ Status, timestamp` | S12, S13, 7.1 |
+| U.2 | Friend request / friendship | `Sender`, `Receiver`, `Status` (requesting / accepted / rejected / removed), `changed_date`, `changed_time` | `Sender, Receiver ⇒ Status, changed_date, changed_time` | S12, S13, 7.1 |
 | — | Stock | `Symbol`, `timestamp`, `open`, `close`, `high`, `low`, `volume` | `Symbol, timestamp ⇒ open, close, high, low, volume` | S4–S8, S10, M3, 7.4 |
 | P.1 | Portfolio | `username`, `portfolio_id`, `name`, `cash` | `Portfolio_id, username ⇒ name, cash` | S2, S3, S4 |
 | P.2 | Holding membership / access | `username`, `portfolio_id` (empty for a stock list), `holding_id`, `character` (holder / owner / viewer) | `Username, holding_id ⇒ portfolio_id, character` | S4, S9, S10, S11, 7.2 |
 | P.3 | Shares in a holding | `holding_id`, `symbol`, `number of shares` | `Holding_id, symbol ⇒ number of shares` | S4, S5, S10, `HoldingsTable` |
-| P.4 | Transaction | `holding_id`, `stock symbol`, `transaction id`, `number of shares`, `timestamp`, `nature of transaction` (buy / sell / deposit / withdraw / transfer), `amount` | `transaction_id ⇒ holding_id, stock_symbol, number of shares, timestamp, nature of transaction, amount` | S5, 7.6 |
+| P.4 | Transaction | `holding_id`, `stock symbol`, `transaction id`, `number of shares`, `made_date`, `made_time`, `nature of transaction` (buy / sell / deposit / withdraw / transfer), `amount` | `transaction_id ⇒ holding_id, stock_symbol, number of shares, made_date, made_time, nature of transaction, amount` | S5, 7.6 |
 | P.5 | Holding info | `holding_id`, `name`, `is_public` | `Holding_id ⇒ name, is_public` | S9, S10, 7.2 |
 | — | Review | `review ID`, `author`, `holding_ID`, `content` (≤ 4000 chars) | `review_id ⇒ author, holding_id, content`; `author, holding_id ⇒ review_id` | S11, M6, 7.3 |
-| — | Statistics cache | `holding_id`, `start date`, `end date`, `statistics`, `computed at` | `Holding_id, start date, end date ⇒ statistics, computed at` | S7, 7.5 |
 
 **How screens map onto the schema:**
 
@@ -726,13 +730,13 @@ and the rule references in Section 7.
 | R11 | Portfolio statistics: COV and Beta of each stock | S7 |
 | R12 | Covariance/correlation matrix of the stocks in the portfolio | S7 |
 | R13 | Statistics over any interval of time | S7 (`IntervalPicker` + custom dates) |
-| R14 | Statistics computed within the database | S7 "Computation (all in SQL)" |
+| R14 | Statistics computed within the database | S7 "Computation (statistics in SQL, final divisions in Python)" |
 | R15 | Statistics cached | S7, 7.5 |
 | R16 | Click a holding → table and plot of past close price | S4 → S8 History tab |
 | R17 | Selectable history intervals (week, month, quarter, year, five years) | S8 `IntervalPicker` |
 | R18 | History integrates historic and new data | S8 (reads **Stock**) |
-| R19 | Select a holding → plot of predicted future close for a user-selected interval | S8 Prediction tab, `HorizonPicker` |
-| R20 | Prediction tool integrated with the database | S8 "Prediction tool" (SQL regression) |
+| R19 | Select a holding → plot of predicted future close for a user-selected interval | S8 Prediction tab (next X trading days) |
+| R20 | Prediction tool integrated with the database | S8 "Prediction tool" (SQL fetch + linear regression in Python) |
 | R21 | Manage stock lists; zero or more per user | S9, S10 |
 | R22 | Stock list = (symbol, shares) pairs with a creator; duplicates across users allowed | S10, M4, §8 |
 | R23 | View all accessible stock lists, tagged private / shared / public | S9 tag rules |

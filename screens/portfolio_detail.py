@@ -1,11 +1,12 @@
-"""S4 — Portfolio detail: cash, holdings and market value, plus cash, trading, statistics and stock views."""
+"""Portfolio detail: cash, holdings and market value, plus cash, trading, statistics and stock views."""
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.widgets import Button, Footer, Static
 
 import query
-from components import EXTERNAL, AppScreen, BuyStockDialog, CashDialog, HoldingsTable, NavBar, fmt_money
+from components import (EXTERNAL, AppScreen, BuyStockDialog, CashDialog, HoldingsTable, NavBar,
+                        SellStockDialog, fmt_money)
 from screens.statistics import StatisticsScreen
 from screens.stock_detail import StockDetailScreen
 from screens.transactions import TransactionsScreen
@@ -38,6 +39,7 @@ class PortfolioDetailScreen(AppScreen):
             yield Button("Withdraw", id="withdraw", variant="warning")
             yield Button("Transfer", id="transfer")
             yield Button("Buy Stock", id="buy", variant="primary")
+            yield Button("Sell Stock", id="sell", variant="error")
             yield Button("Transactions", id="transactions")
             yield Button("Statistics", id="statistics")
             yield Button("View Stock", id="view-stock")
@@ -81,6 +83,8 @@ class PortfolioDetailScreen(AppScreen):
                 )
             case "buy":
                 self._open_buy_dialog()
+            case "sell":
+                self._open_sell_dialog()
             case "view-stock":
                 self._view_stock()
             case "transactions":
@@ -95,6 +99,32 @@ class PortfolioDetailScreen(AppScreen):
         # Start on the highlighted holding, so buying more of it is quick.
         initial = self.query_one(HoldingsTable).selected_symbol()
         self.app.push_screen(BuyStockDialog(stocks, self.portfolio["cash"], initial), self._buy)
+
+    def _open_sell_dialog(self) -> None:
+        holdings = self.safe(query.get_holdings, self.username, self.portfolio_id)
+        if holdings is None:
+            return
+        if not holdings:
+            self.notify("This portfolio has no stocks to sell", severity="warning")
+            return
+        stocks = self.safe(query.search_stocks, "")
+        if stocks is None:
+            return
+        held = {h["symbol"]: h["shares"] for h in holdings}
+        initial = self.query_one(HoldingsTable).selected_symbol()
+        self.app.push_screen(SellStockDialog(stocks, self.portfolio["cash"], held, initial), self._sell)
+
+    def _sell(self, order) -> None:
+        if order is None:
+            return
+        symbol, shares, price = order["symbol"], order["shares"], order["price"]
+        try:
+            query.sell_stock(self.username, self.portfolio_id, symbol, shares, price)
+        except (ValueError, query.DBError) as e:
+            self.notify(str(e), severity="error")
+            return
+        self.notify(f"Sold {shares} {symbol} for {fmt_money(shares * price)}")
+        self.load_data()
 
     def _buy(self, order) -> None:
         if order is None:

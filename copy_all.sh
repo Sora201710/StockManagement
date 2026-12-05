@@ -1,0 +1,1 @@
+cp -r components.py create_db_tables.py main.py query.py README.md requirements.txt screens ../CSCC43_Final

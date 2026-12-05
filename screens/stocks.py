@@ -1,4 +1,4 @@
-"""S6 — Stock browser: search all stocks, open one (S8), and add new daily data."""
+"""Stock browser: search all stocks, open one, and add new daily data."""
 
 from datetime import timedelta
 

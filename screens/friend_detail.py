@@ -1,4 +1,4 @@
-"""S13 — Friend detail: the stock lists a friend shares with me, and the lists I share with them."""
+"""Friend detail: the stock lists a friend shares with me, and the lists I share with them."""
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal

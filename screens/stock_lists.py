@@ -1,4 +1,4 @@
-"""S9 — Stock lists: every list the user can access (own, shared with them, public)."""
+"""Stock lists: every list the user can access (own, shared with them, public)."""
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal

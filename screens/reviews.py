@@ -1,4 +1,4 @@
-"""S11 — Reviews of a stock list: read the ones you may see, and write, edit or delete your own."""
+"""Reviews of a stock list: read the ones you may see, and write, edit or delete your own."""
 
 from rich.markup import escape
 from textual.app import ComposeResult
@@ -91,8 +91,7 @@ class ReviewsScreen(AppScreen):
             note = "This list isn't public, so you only see your own review."
         self.query_one("#reviews-note", Static).update(note)
 
-        # Rebuilt in one exclusive worker: a reload that starts while the previous one is still
-        # swapping cards replaces it, so cards are never mounted twice.
+        # Exclusive worker, so cards are never mounted twice.
         self.run_worker(self._show_cards(reviews), group="review-cards", exclusive=True)
 
         text = self.query_one("#my-review-text", Static)

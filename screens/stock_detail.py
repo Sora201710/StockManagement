@@ -1,4 +1,4 @@
-"""S8 — Stock detail: price history (chart + table) and future price predictions for one stock."""
+"""Stock detail: price history (chart + table) and future price predictions for one stock."""
 
 import statistics
 from datetime import timedelta
@@ -6,10 +6,10 @@ from datetime import timedelta
 from textual import work
 from textual.app import ComposeResult
 from textual.containers import Horizontal
-from textual.widgets import DataTable, Footer, Select, Static, TabbedContent, TabPane
+from textual.widgets import Button, DataTable, Footer, Input, Static, TabbedContent, TabPane
 
 import query
-from components import AppScreen, HorizonPicker, IntervalPicker, NavBar, PriceChart, fmt_money, right
+from components import AppScreen, IntervalPicker, NavBar, PriceChart, fmt_money, right
 
 
 class StockDetailScreen(AppScreen):
@@ -20,16 +20,16 @@ class StockDetailScreen(AppScreen):
     #history-summary, #prediction-summary { height: auto; margin: 0 2; color: $text-muted; }
     #history-chart, #prediction-chart { height: 1fr; min-height: 10; margin: 0 1; }
     #history-table, #prediction-table { height: 10; margin: 0 1; }
-    #prediction-controls { height: auto; }
-    #prediction-method { width: 44; margin-top: 1; }
     #prediction-notice { height: auto; margin: 0 2; color: $warning; text-style: italic; }
+    #prediction-controls { height: auto; margin: 1 2 0 2; }
+    #prediction-controls Static { width: auto; height: 3; content-align: left middle; margin-right: 1; }
+    #prediction-days { width: 10; margin-right: 1; }
     """
 
     def __init__(self, symbol):
         super().__init__()
         self.symbol = symbol
-        self.interval = None
-        self.horizon = None
+        self.interval = None  # set once the user applies a date range
         self.ready = False  # False if the screen could not load (database down or unknown symbol)
 
     def compose(self) -> ComposeResult:
@@ -50,17 +50,17 @@ class StockDetailScreen(AppScreen):
         yield Static("", id="stock-header")
         with TabbedContent(id="stock-tabs"):
             with TabPane("History", id="tab-history"):
-                yield IntervalPicker(latest, earliest, default="1Y")
-                yield Static("", id="history-summary")
+                yield IntervalPicker(latest, earliest)
+                yield Static("Enter a date range and press Apply to see the price history.",
+                             id="history-summary")
                 yield PriceChart(id="history-chart")
                 yield DataTable(id="history-table", zebra_stripes=True)
             with TabPane("Prediction", id="tab-prediction"):
                 with Horizontal(id="prediction-controls"):
-                    yield HorizonPicker(default="1M")
-                    yield Select(
-                        [(label, key) for key, label in query.PREDICTION_METHODS.items()],
-                        allow_blank=False, id="prediction-method",
-                    )
+                    yield Static("Predict the next")
+                    yield Input(str(query.PREDICTION_DAYS), type="integer", id="prediction-days")
+                    yield Static("trading days")
+                    yield Button("Predict", id="predict", variant="primary")
                 yield Static("", id="prediction-summary")
                 yield PriceChart(id="prediction-chart")
                 yield DataTable(id="prediction-table", zebra_stripes=True)
@@ -70,11 +70,12 @@ class StockDetailScreen(AppScreen):
     def on_mount(self) -> None:
         if not self.ready:
             return
+        self.query_one("#history-chart").display = False  # until a range is applied
         self.query_one("#history-table", DataTable).add_columns(
             "Date", "Open", "High", "Low", "Close", "Volume"
         )
         self.query_one("#prediction-table", DataTable).add_columns(
-            "Date", "Predicted Close", "Low (95%)", "High (95%)"
+            "Date", "Predicted Close"
         )
 
     def load_data(self) -> None:
@@ -90,8 +91,7 @@ class StockDetailScreen(AppScreen):
         self.query_one("#stock-header", Static).update(header)
         if self.interval:
             self._show_history(*self.interval)
-        if self.horizon:
-            self._predict()
+        self._predict()
 
     # -- history ------------------------------------------------------------
 
@@ -105,6 +105,7 @@ class StockDetailScreen(AppScreen):
         chart = self.query_one("#history-chart", PriceChart)
         table = self.query_one("#history-table", DataTable)
         table.clear()
+        chart.display = True
         chart.show(
             [("Close", [r["date"] for r in rows], [r["close"] for r in rows], "cyan")],
             title=f"{self.symbol} close price, {start} → {end}",
@@ -131,23 +132,27 @@ class StockDetailScreen(AppScreen):
 
     # -- prediction ---------------------------------------------------------
 
-    def on_horizon_picker_changed(self, event: HorizonPicker.Changed) -> None:
-        self.horizon = event.trading_days
-        self._predict()
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "predict":
+            self._predict()
 
-    def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "prediction-method" and self.horizon:
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "prediction-days":
             self._predict()
 
     def _predict(self) -> None:
-        method = self.query_one("#prediction-method", Select).value
+        """Predict the number of trading days in the input (regression on the last 3 months)."""
+        raw = self.query_one("#prediction-days", Input).value.strip()
+        if not raw.isdigit() or not 1 <= int(raw) <= query.MAX_PREDICTION_DAYS:
+            self.notify(f"Enter between 1 and {query.MAX_PREDICTION_DAYS} trading days", severity="error")
+            return
         self.query_one("#prediction-chart").loading = True
-        self._predict_worker(self.horizon, method)
+        self._predict_worker(int(raw))
 
     @work(thread=True, exclusive=True)
-    def _predict_worker(self, days, method) -> None:
+    def _predict_worker(self, days) -> None:
         try:
-            predictions = query.predict_prices(self.symbol, days, method)
+            predictions = query.predict_prices(self.symbol, days)
             # Recent actual closes to draw before the prediction.
             lookback = min(252, max(60, 3 * days))
             end = query.get_latest_date()
@@ -156,13 +161,13 @@ class StockDetailScreen(AppScreen):
         except query.DBError as e:
             self.app.call_from_thread(self._prediction_failed, str(e))
             return
-        self.app.call_from_thread(self._show_prediction, predictions, history, method)
+        self.app.call_from_thread(self._show_prediction, predictions, history)
 
     def _prediction_failed(self, message) -> None:
         self.query_one("#prediction-chart").loading = False
         self.notify(message, title="Database error", severity="error", timeout=8)
 
-    def _show_prediction(self, predictions, history, method) -> None:
+    def _show_prediction(self, predictions, history) -> None:
         self.query_one("#prediction-chart").loading = False
         chart = self.query_one("#prediction-chart", PriceChart)
         summary = self.query_one("#prediction-summary", Static)
@@ -178,21 +183,13 @@ class StockDetailScreen(AppScreen):
             [
                 ("Actual close", [r["date"] for r in history], [r["close"] for r in history], "cyan"),
                 ("Predicted", dates, [p["predicted"] for p in predictions], "orange"),
-                ("95% low", dates, [p["low"] for p in predictions], "gray"),
-                ("95% high", dates, [p["high"] for p in predictions], "gray"),
             ],
             title=f"{self.symbol}: next {len(predictions)} trading days",
         )
         final = predictions[-1]
         summary.update(
-            f"{query.PREDICTION_METHODS[method]}    "
-            f"Predicted close on {final['date']}: {fmt_money(final['predicted'])} "
-            f"(95% range {fmt_money(final['low'])} – {fmt_money(final['high'])})"
+            "Linear regression on the last 3 months    "
+            f"Predicted close on {final['date']}: {fmt_money(final['predicted'])}"
         )
         for p in predictions:
-            table.add_row(
-                str(p["date"]),
-                right(fmt_money(p["predicted"])),
-                right(fmt_money(p["low"])),
-                right(fmt_money(p["high"])),
-            )
+            table.add_row(str(p["date"]), right(fmt_money(p["predicted"])))

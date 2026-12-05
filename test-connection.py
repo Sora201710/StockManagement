@@ -9,7 +9,7 @@ so running the tests never changes what is stored in the database.
 """
 
 import unittest
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 import psycopg
@@ -29,14 +29,15 @@ DB_CONFIG = {
 # Expected columns of each table created by create_db_tables.py (see skills/SCHEMA.md).
 EXPECTED_COLUMNS = {
     "users": ["username", "password"],
-    "friend_requests": ["sender", "receiver", "status", "timestamp"],
+    "friend_requests": ["sender", "receiver", "status", "changed_date", "changed_time"],
     "portfolios": ["portfolio_id", "username", "name", "cash"],
     "holdings": ["holding_id", "name", "is_public"],
     "holding_access": ["username", "holding_id", "portfolio_id", "character"],
     "holding_stocks": ["holding_id", "symbol", "shares"],
-    "transactions": ["transaction_id", "holding_id", "symbol", "shares", "timestamp", "type", "amount"],
-    "reviews": ["review_id", "author", "holding_id", "content", "created_at", "updated_at"],
-    "statistics_cache": ["holding_id", "start_date", "end_date", "statistics", "computed_at"],
+    "transactions": ["transaction_id", "holding_id", "symbol", "shares", "made_date", "made_time",
+                     "type", "amount"],
+    "reviews": ["review_id", "author", "holding_id", "content", "created_date", "created_time",
+                "updated_date", "updated_time"],
 }
 
 EXPECTED_PRIMARY_KEYS = {
@@ -48,8 +49,25 @@ EXPECTED_PRIMARY_KEYS = {
     "holding_stocks": ["holding_id", "symbol"],
     "transactions": ["transaction_id"],
     "reviews": ["review_id"],
-    "statistics_cache": ["holding_id", "start_date", "end_date"],
 }
+
+# The statistics cache: materialized views and their columns.
+EXPECTED_MATERIALIZED_VIEWS = {
+    "stock_daily_returns": ["symbol", "timestamp", "close", "prev_timestamp", "r"],
+    "market_daily_returns": ["timestamp", "m"],
+}
+
+# A date and time for rows the tests insert directly.
+DAY, TIME = date(2026, 1, 2), time(12, 0)
+
+
+def insert_review(conn, author, holding_id, content):
+    """Insert a review directly (bypassing query.save_review's access check)."""
+    conn.execute(
+        "INSERT INTO reviews (review_id, author, holding_id, content, created_date, created_time)"
+        " VALUES (%s, %s, %s, %s, %s, %s)",
+        (query._next_id(conn, query.MAX_REVIEW_ID), author, holding_id, content, DAY, TIME),
+    )
 
 
 NOT_CONNECTED = "Database not connected"
@@ -134,14 +152,17 @@ class TestAppTables(DatabaseTestCase):
 
     def primary_key_of(self, table):
         rows = self.conn.execute(
-            """SELECT a.attname
-               FROM pg_index i
-               JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
-               WHERE i.indrelid = %s::regclass AND i.indisprimary
-               ORDER BY array_position(i.indkey, a.attnum)""",
+            """SELECT k.column_name
+               FROM information_schema.table_constraints c
+               JOIN information_schema.key_column_usage k
+                 ON k.constraint_name = c.constraint_name AND k.table_schema = c.table_schema
+                AND k.table_name = c.table_name
+               WHERE c.table_schema = 'public' AND c.table_name = %s
+                 AND c.constraint_type = 'PRIMARY KEY'
+               ORDER BY k.ordinal_position""",
             (table,),
         ).fetchall()
-        return [r["attname"] for r in rows]
+        return [r["column_name"] for r in rows]
 
     # -- structure ------------------------------------------------------------
 
@@ -163,6 +184,19 @@ class TestAppTables(DatabaseTestCase):
             with self.subTest(table=table):
                 self.assertEqual(self.primary_key_of(table), expected)
 
+    def test_materialized_views(self):
+        rows = self.conn.execute(
+            "SELECT matviewname, ispopulated FROM pg_matviews WHERE schemaname = 'public'"
+        ).fetchall()
+        existing = {r["matviewname"]: r["ispopulated"] for r in rows}
+        for view, columns in EXPECTED_MATERIALIZED_VIEWS.items():
+            with self.subTest(view=view):
+                self.assertIn(view, existing, "Missing materialized view (run create_db_tables.py)")
+                self.assertTrue(existing[view])
+                row = self.conn.execute(f"SELECT * FROM {view} LIMIT 1").fetchone()
+                self.assertIsNotNone(row, "Empty statistics cache (run create_db_tables.py)")
+                self.assertEqual(list(row), columns)
+
     def test_tables_are_selectable(self):
         for table in EXPECTED_COLUMNS:
             with self.subTest(table=table):
@@ -170,110 +204,101 @@ class TestAppTables(DatabaseTestCase):
 
     # -- behaviour (all rolled back) --------------------------------------------
 
+    def new_id(self, statement):
+        return query._next_id(self.conn, statement)
+
     def create_user_with_portfolio(self, username="zz_test_user"):
         """Insert a user, a portfolio and its holding. Returns (portfolio_id, holding_id)."""
         self.conn.execute("INSERT INTO users VALUES (%s, 'hash')", (username,))
-        pid = self.conn.execute(
-            "INSERT INTO portfolios (username, name, cash) VALUES (%s, 'Main', 100) RETURNING portfolio_id",
-            (username,),
-        ).fetchone()["portfolio_id"]
-        hid = self.conn.execute("INSERT INTO holdings DEFAULT VALUES RETURNING holding_id").fetchone()["holding_id"]
-        self.conn.execute(
-            "INSERT INTO holding_access VALUES (%s, %s, %s, 'holder')", (username, hid, pid)
-        )
+        pid = self.new_id(query.MAX_PORTFOLIO_ID)
+        self.conn.execute("INSERT INTO portfolios (portfolio_id, username, name, cash) VALUES (%s, %s, 'Main', 10000)",
+                          (pid, username))
+        hid = self.insert_holding()
+        self.conn.execute("INSERT INTO holding_access VALUES (%s, %s, %s, 'holder')", (username, hid, pid))
         return pid, hid
+
+    def insert_holding(self, name=None):
+        hid = self.new_id(query.MAX_HOLDING_ID)
+        self.conn.execute("INSERT INTO holdings (holding_id, name) VALUES (%s, %s)", (hid, name))
+        return hid
+
+    def insert_transaction(self, hid, kind, amount, symbol=None, shares=None):
+        self.conn.execute(
+            "INSERT INTO transactions VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (self.new_id(query.MAX_TRANSACTION_ID), hid, symbol, shares, DAY, TIME, kind, amount),
+        )
+
+    def insert_review(self, author, hid, content):
+        insert_review(self.conn, author, hid, content)
+
+    def request(self, sender, receiver, status):
+        """INSERT statement and parameters for one friend request."""
+        return ("INSERT INTO friend_requests VALUES (%s, %s, %s, %s, %s)",
+                (sender, receiver, status, DAY, TIME))
 
     def test_full_insert_round_trip(self):
         with self.rollback_only():
             pid, hid = self.create_user_with_portfolio()
             self.conn.execute("INSERT INTO users VALUES ('zz_test_friend', 'hash')")
-            self.conn.execute(
-                "INSERT INTO friend_requests (sender, receiver, status) VALUES ('zz_test_user', 'zz_test_friend', 'requesting')"
-            )
+            self.conn.execute(*self.request("zz_test_user", "zz_test_friend", "requesting"))
             self.conn.execute("INSERT INTO holding_stocks VALUES (%s, 'AAPL', 10)", (hid,))
-            self.conn.execute(
-                "INSERT INTO transactions (holding_id, symbol, shares, type, amount) VALUES (%s, 'AAPL', 10, 'buy', -1595.40)",
-                (hid,),
-            )
-            self.conn.execute(
-                "INSERT INTO transactions (holding_id, type, amount) VALUES (%s, 'deposit', 500)", (hid,)
-            )
-            self.conn.execute(
-                "INSERT INTO reviews (author, holding_id, content) VALUES ('zz_test_friend', %s, 'Nice list')", (hid,)
-            )
-            self.conn.execute(
-                """INSERT INTO statistics_cache (holding_id, start_date, end_date, statistics)
-                   VALUES (%s, '2017-02-07', '2018-02-07', '{"stocks": []}')""",
-                (hid,),
-            )
+            self.insert_transaction(hid, "buy", -159540, "AAPL", 10)
+            self.insert_transaction(hid, "deposit", 50000)
+            self.insert_review("zz_test_friend", hid, "Nice list")
             count = self.conn.execute(
                 "SELECT COUNT(*) AS n FROM transactions WHERE holding_id = %s", (hid,)
             ).fetchone()["n"]
             self.assertEqual(count, 2)
 
-    def test_username_unique_ignoring_case(self):
+    def test_usernames_are_case_sensitive(self):
         with self.rollback_only():
             self.conn.execute("INSERT INTO users VALUES ('zz_test_user', 'hash')")
-            self.assertRejected("INSERT INTO users VALUES ('ZZ_TEST_USER', 'hash')")
+            self.conn.execute("INSERT INTO users VALUES ('ZZ_TEST_USER', 'hash')")  # a different user
+            self.assertRejected("INSERT INTO users VALUES ('zz_test_user', 'hash')")
+            self.assertRejected("INSERT INTO users VALUES ('', 'hash')")
 
     def test_friend_request_rules(self):
         with self.rollback_only():
             self.conn.execute("INSERT INTO users VALUES ('zz_test_a', 'h'), ('zz_test_b', 'h')")
-            self.assertRejected(  # can't befriend yourself
-                "INSERT INTO friend_requests (sender, receiver, status) VALUES ('zz_test_a', 'zz_test_a', 'requesting')"
-            )
-            self.assertRejected(  # unknown status
-                "INSERT INTO friend_requests (sender, receiver, status) VALUES ('zz_test_a', 'zz_test_b', 'maybe')"
-            )
-            self.conn.execute(
-                "INSERT INTO friend_requests (sender, receiver, status) VALUES ('zz_test_a', 'zz_test_b', 'requesting')"
-            )
-            self.assertRejected(  # no duplicate requests
-                "INSERT INTO friend_requests (sender, receiver, status) VALUES ('zz_test_a', 'zz_test_b', 'requesting')"
-            )
+            self.assertRejected(*self.request("zz_test_a", "zz_test_a", "requesting"))  # not yourself
+            self.assertRejected(*self.request("zz_test_a", "zz_test_b", "maybe"))  # unknown status
+            self.conn.execute(*self.request("zz_test_a", "zz_test_b", "requesting"))
+            self.assertRejected(*self.request("zz_test_a", "zz_test_b", "requesting"))  # no duplicates
 
     def test_portfolio_rules(self):
         with self.rollback_only():
             pid, hid = self.create_user_with_portfolio()
             self.assertRejected("UPDATE portfolios SET cash = -1 WHERE portfolio_id = %s", (pid,))
             self.assertRejected(  # names unique per user
-                "INSERT INTO portfolios (username, name) VALUES ('zz_test_user', 'Main')"
+                "INSERT INTO portfolios (portfolio_id, username, name) VALUES (%s, 'zz_test_user', 'Main')",
+                (pid + 1,),
             )
             self.assertRejected("INSERT INTO holding_stocks VALUES (%s, 'AAPL', 0)", (hid,))
 
     def test_holding_access_character_rules(self):
         with self.rollback_only():
             pid, _ = self.create_user_with_portfolio()
-            hid = self.conn.execute("INSERT INTO holdings (name) VALUES ('List') RETURNING holding_id").fetchone()["holding_id"]
-            self.assertRejected(  # holder needs a portfolio
-                "INSERT INTO holding_access VALUES ('zz_test_user', %s, NULL, 'holder')", (hid,)
-            )
-            self.assertRejected(  # owner must not have one
-                "INSERT INTO holding_access VALUES ('zz_test_user', %s, %s, 'owner')", (hid, pid)
+            hid = self.insert_holding("List")
+            self.assertRejected(  # unknown character
+                "INSERT INTO holding_access VALUES ('zz_test_user', %s, NULL, 'editor')", (hid,)
             )
             self.conn.execute("INSERT INTO holding_access VALUES ('zz_test_user', %s, NULL, 'owner')", (hid,))
 
     def test_transaction_rules(self):
         with self.rollback_only():
             _, hid = self.create_user_with_portfolio()
-            self.assertRejected(  # buy needs symbol and shares
-                "INSERT INTO transactions (holding_id, type, amount) VALUES (%s, 'buy', -10)", (hid,)
-            )
-            self.assertRejected(  # deposit must not have a symbol
-                "INSERT INTO transactions (holding_id, symbol, shares, type, amount) VALUES (%s, 'AAPL', 1, 'deposit', 10)",
-                (hid,),
-            )
-            self.assertRejected(  # unknown type
-                "INSERT INTO transactions (holding_id, type, amount) VALUES (%s, 'gift', 10)", (hid,)
-            )
+            row = "INSERT INTO transactions VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
+            tid = self.new_id(query.MAX_TRANSACTION_ID)
+            self.assertRejected(row, (tid, hid, None, None, DAY, TIME, "gift", 1000))  # unknown type
+            self.assertRejected(row, (tid, hid, "AAPL", 0, DAY, TIME, "buy", -1000))  # shares > 0
 
     def test_review_rules(self):
         with self.rollback_only():
             _, hid = self.create_user_with_portfolio()
-            self.conn.execute("INSERT INTO reviews (author, holding_id, content) VALUES ('zz_test_user', %s, 'ok')", (hid,))
-            self.assertRejected(  # one review per user per list
-                "INSERT INTO reviews (author, holding_id, content) VALUES ('zz_test_user', %s, 'again')", (hid,)
-            )
+            self.insert_review("zz_test_user", hid, "ok")
+            with self.assertRaises(psycopg.errors.IntegrityError):  # one review per user per list
+                with self.conn.transaction():
+                    self.insert_review("zz_test_user", hid, "again")
             with self.assertRaises(psycopg.errors.StringDataRightTruncation):  # max 4000 characters
                 with self.conn.transaction():
                     self.conn.execute(
@@ -284,7 +309,7 @@ class TestAppTables(DatabaseTestCase):
         with self.rollback_only():
             _, hid = self.create_user_with_portfolio()
             self.conn.execute("INSERT INTO holding_stocks VALUES (%s, 'AAPL', 5)", (hid,))
-            self.conn.execute("INSERT INTO reviews (author, holding_id, content) VALUES ('zz_test_user', %s, 'ok')", (hid,))
+            self.insert_review("zz_test_user", hid, "ok")
             self.conn.execute("DELETE FROM holdings WHERE holding_id = %s", (hid,))
             for table in ("holding_access", "holding_stocks", "reviews"):
                 with self.subTest(table=table):
@@ -377,10 +402,10 @@ class TestAuthQueries(QueryTestCase):
 
     def test_register_rejects_duplicate_username(self):
         query.register_user(self.USER, self.PASSWORD)
-        for name in (self.USER, self.USER.upper()):  # also when only the case differs
-            with self.subTest(username=name):
-                with self.assertRaisesRegex(ValueError, "already exists"):
-                    query.register_user(name, "another-password")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            query.register_user(self.USER, "another-password")
+        # Usernames are case-sensitive: only the case differs, so this is a different user.
+        self.assertEqual(query.register_user(self.USER.upper(), self.PASSWORD), {"username": self.USER.upper()})
 
     def test_register_rejects_invalid_username(self):
         for name in ("ab", "has space", "x" * 31, "semi;colon"):
@@ -401,9 +426,9 @@ class TestAuthQueries(QueryTestCase):
         query.register_user(self.USER, self.PASSWORD)
         self.assertEqual(query.authenticate(self.USER, self.PASSWORD), {"username": self.USER})
 
-    def test_login_ignores_username_case(self):
+    def test_login_username_is_case_sensitive(self):
         query.register_user(self.USER, self.PASSWORD)
-        self.assertEqual(query.authenticate(self.USER.upper(), self.PASSWORD), {"username": self.USER})
+        self.assertIsNone(query.authenticate(self.USER.upper(), self.PASSWORD))
 
     def test_login_with_wrong_password(self):
         query.register_user(self.USER, self.PASSWORD)
@@ -557,8 +582,8 @@ class TestPortfolioQueries(PortfolioTestCase):
         self.fund("1000")
         query.create_portfolio(self.USER, "Growth")
         self.conn.execute(
-            "INSERT INTO friend_requests (sender, receiver, status) VALUES (%s, %s, 'requesting')",
-            (self.OTHER, self.USER),
+            "INSERT INTO friend_requests VALUES (%s, %s, 'requesting', %s, %s)",
+            (self.OTHER, self.USER, DAY, TIME),
         )
         s = query.get_home_summary(self.USER)
         self.assertEqual(s, {"net_worth": Decimal("1000.00"), "portfolio_count": 2,
@@ -642,8 +667,24 @@ class TestTradingQueries(PortfolioTestCase):
         self.assertEqual((incoming["type"], incoming["amount"]), ("TRANSFER", Decimal("1000.00")))
 
 
+def returns_from_stocks(conn, start, end):
+    """{symbol: {day: daily return}} for every stock, from the `stocks` table, for the days in
+    [start, end] whose previous close is also in [start, end]."""
+    rows = conn.execute(
+        "SELECT symbol, timestamp, close FROM stocks"
+        " WHERE timestamp >= %s AND timestamp <= %s AND close > 0 ORDER BY symbol, timestamp",
+        (start, end),
+    ).fetchall()
+    returns = {}
+    for prev, row in zip(rows, rows[1:]):
+        returns.setdefault(row["symbol"], {})
+        if prev["symbol"] == row["symbol"]:
+            returns[row["symbol"]][row["timestamp"]] = row["close"] / prev["close"] - 1
+    return returns
+
+
 class TestStatisticsQueries(PortfolioTestCase):
-    """S7 Statistics: computed in the database and cached."""
+    """S7 Statistics: computed in the database and cached in the app."""
 
     START, END = date(2017, 2, 7), date(2018, 2, 7)
 
@@ -684,26 +725,84 @@ class TestStatisticsQueries(PortfolioTestCase):
         variance = sum((x - mean) ** 2 for x in r) / (len(r) - 1)
         self.assertAlmostEqual(cov[("AAPL", "AAPL")], variance, places=6)
 
-    def test_second_call_comes_from_the_cache(self):
-        first = self.stats()
-        second = self.stats()
-        self.assertFalse(first["cached"])
-        self.assertTrue(second["cached"])
-        self.assertEqual(first["computed_at"], second["computed_at"])
-        self.assertEqual(first["stocks"], second["stocks"])
-        self.assertFalse(self.stats(force=True)["cached"])
+    def test_reads_come_from_the_materialized_views(self):
+        printed = []
+        original = query._PrintingCursor.execute
 
-    def test_trading_clears_the_cache(self):
+        def spy(cursor, sql, params=None, **kwargs):
+            printed.append(str(sql))
+            return original(cursor, sql, params, **kwargs)
+
+        query._PrintingCursor.execute = spy
+        try:
+            self.stats()
+        finally:
+            query._PrintingCursor.execute = original
+        reads = [query.CLOSE_STATS, query.MARKET_STATS, query.PAIR_STATS]
+        self.assertEqual([q for q in printed if q in reads], reads)
+        for q in reads:
+            self.assertIn("stock_daily_returns", q)
+            self.assertNotRegex(q, r"FROM stocks\b")  # never recomputed from the stocks table
+        self.assertIn("market_daily_returns", query.MARKET_STATS)
+
+    def test_same_numbers_as_the_stocks_table(self):
+        # The statistics worked out again here, straight from `stocks`: returns from consecutive
+        # closes, the market return as the average of every stock's return that day, and Beta and
+        # the covariance from the sum formulas.
+        for start, end in [(self.START, self.END), (date(2016, 5, 3), date(2016, 5, 4))]:
+            with self.subTest(start=start):
+                returns = returns_from_stocks(self.conn, start, end)
+                market = {}
+                for by_day in returns.values():
+                    for day, r in by_day.items():
+                        market.setdefault(day, []).append(r)
+                market = {day: sum(rs) / len(rs) for day, rs in market.items()}
+                s = self.stats_between(start, end)
+                for row in s["stocks"]:
+                    pairs = [(market[d], r) for d, r in returns[row["symbol"]].items() if d in market]
+                    n = len(pairs)
+                    sm, sr = sum(m for m, _ in pairs), sum(r for _, r in pairs)
+                    smm, srm = sum(m * m for m, _ in pairs), sum(m * r for m, r in pairs)
+                    expected = (n * srm - sr * sm) / (n * smm - sm * sm) if n >= 2 else None
+                    if expected is None:
+                        self.assertIsNone(row["beta"])
+                    else:
+                        self.assertAlmostEqual(row["beta"], expected, delta=1e-6 * max(1, abs(expected)))
+                a, b = returns["AAPL"], returns["MSFT"]
+                days = [d for d in a if d in b]
+                if len(days) >= 2:
+                    ma, mb = sum(a[d] for d in days) / len(days), sum(b[d] for d in days) / len(days)
+                    cov = sum((a[d] - ma) * (b[d] - mb) for d in days) / (len(days) - 1)
+                    self.assertAlmostEqual(s["covariance"][("AAPL", "MSFT")], cov, delta=1e-9)
+                else:
+                    self.assertIsNone(s["covariance"].get(("AAPL", "MSFT")))
+
+    def stats_between(self, start, end):
+        return query.get_statistics(self.USER, "portfolio", self.pid, start, end)
+
+    def test_trading_shows_at_once(self):
+        # The views cache prices only; shares come from holding_stocks, so no refresh is needed.
         self.stats()
         query.sell_stock(self.USER, self.pid, "MSFT", 20, Decimal("100"))
+        query.buy_stock(self.USER, self.pid, "AAPL", 5, Decimal("100"))
         s = self.stats()
-        self.assertFalse(s["cached"])
         self.assertEqual(s["symbols"], ["AAPL"])
+        self.assertEqual(s["stocks"][0]["shares"], 15)
 
-    def test_new_stock_data_clears_covering_cache(self):
-        self.stats()
+    def test_new_stock_data_refreshes_the_views(self):
         query.add_stock_data("ZZTST", date(2017, 6, 1), 10, 11, 9, 10, 100)
-        self.assertFalse(self.stats()["cached"])
+        query.add_stock_data("ZZTST", date(2017, 6, 2), 10, 13, 9, 12, 100)
+        conn = query.get_connection()
+        rows = conn.execute(
+            "SELECT timestamp, r FROM stock_daily_returns WHERE symbol = 'ZZTST' ORDER BY timestamp"
+        ).fetchall()
+        # The first day has no previous close, so only the second day is in the view.
+        self.assertEqual([r["timestamp"] for r in rows], [date(2017, 6, 2)])
+        self.assertAlmostEqual(rows[0]["r"], 0.2, places=5)
+
+    def test_refresh_statistics_views(self):
+        query.refresh_statistics_views()
+        self.assertEqual(self.stats()["symbols"], ["AAPL", "MSFT"])
 
     def test_empty_portfolio_has_no_stocks(self):
         pid2 = query.create_portfolio(self.USER, "Empty")
@@ -724,9 +823,14 @@ class TestStatisticsQueries(PortfolioTestCase):
 class TestStockQueries(QueryTestCase):
     """S8 Stock Detail (and S6): prices, history, predictions and adding daily data."""
 
+    def last_day(self, symbol):
+        """The symbol's own newest date (other symbols may have newer rows added in the app)."""
+        return self.conn.execute("SELECT MAX(timestamp) AS d FROM stocks WHERE symbol = %s",
+                                 (symbol,)).fetchone()["d"]
+
     def test_latest_price(self):
         latest = query.get_latest_price("AAPL")
-        self.assertEqual(latest["date"], query.get_latest_date())
+        self.assertEqual(latest["date"], self.last_day("AAPL"))
         self.assertGreater(latest["close"], 0)
         self.assertIsNotNone(latest["prev_close"])
         self.assertIsNone(query.get_latest_price("ZZZZZ"))
@@ -748,14 +852,12 @@ class TestStockQueries(QueryTestCase):
         self.assertEqual(len(query.search_stocks("")), len(query.get_stock_symbols()))
 
     def test_prediction(self):
-        last = query.get_latest_date()
-        for method in query.PREDICTION_METHODS:
-            with self.subTest(method=method):
-                rows = query.predict_prices("AAPL", 21, method)
-                self.assertEqual(len(rows), 21)
-                self.assertGreater(rows[0]["date"], last)
-                self.assertTrue(all(r["date"].weekday() < 5 for r in rows))  # trading days only
-                self.assertTrue(all(r["low"] <= r["predicted"] <= r["high"] for r in rows))
+        last = self.last_day("AAPL")
+        rows = query.predict_prices("AAPL", 21)
+        self.assertEqual(len(rows), 21)
+        self.assertGreater(rows[0]["date"], last)
+        self.assertTrue(all(r["date"].weekday() < 5 for r in rows))  # trading days only
+        self.assertTrue(all(r["predicted"] > 0 for r in rows))
         self.assertEqual(query.predict_prices("ZZZZZ", 5), [])
 
     def test_add_stock_data_and_overwrite(self):
@@ -790,11 +892,18 @@ class SocialTestCase(QueryTestCase):
 
     def age_requests(self, minutes):
         """Pretend every request between the test users changed `minutes` ago."""
-        self.conn.execute(
-            "UPDATE friend_requests SET timestamp = timestamp - make_interval(mins => %s) "
-            "WHERE sender IN (%s, %s, %s)",
-            (minutes, self.A, self.B, self.C),
-        )
+        users = (self.A, self.B, self.C)
+        rows = self.conn.execute(
+            "SELECT sender, receiver, changed_date, changed_time FROM friend_requests"
+            " WHERE sender = %s OR sender = %s OR sender = %s", users,
+        ).fetchall()
+        for r in rows:
+            moved = datetime.combine(r["changed_date"], r["changed_time"]) - timedelta(minutes=minutes)
+            self.conn.execute(
+                "UPDATE friend_requests SET changed_date = %s, changed_time = %s"
+                " WHERE sender = %s AND receiver = %s",
+                (moved.date(), moved.time(), r["sender"], r["receiver"]),
+            )
 
     def names(self, rows):
         return [r["username"] for r in rows]
@@ -809,7 +918,9 @@ class TestFriendQueries(SocialTestCase):
         self.assertEqual(query.get_outgoing_requests(self.A), [])
 
     def test_send_request_shows_on_both_sides(self):
-        self.assertEqual(query.send_friend_request(self.A, self.B.upper()), self.B)  # any case
+        with self.assertRaisesRegex(ValueError, "User not found"):  # usernames are case-sensitive
+            query.send_friend_request(self.A, self.B.upper())
+        self.assertEqual(query.send_friend_request(self.A, self.B), self.B)
         self.assertEqual(self.names(query.get_outgoing_requests(self.A)), [self.B])
         self.assertEqual(self.names(query.get_incoming_requests(self.B)), [self.A])
         self.assertEqual(query.get_incoming_requests(self.A), [])
@@ -1031,9 +1142,7 @@ class TestStockListQueries(SocialTestCase):
     def test_delete_list_cascades(self):
         query.set_stock_list_item(self.A, self.list_id, "AAPL", 1)
         query.share_stock_list(self.A, self.list_id, self.B)
-        self.conn.execute(
-            "INSERT INTO reviews (author, holding_id, content) VALUES (%s, %s, 'Nice')", (self.B, self.list_id)
-        )
+        insert_review(self.conn, self.B, self.list_id, "Nice")
         query.delete_stock_list(self.A, self.list_id)
         self.assertIsNone(query.get_stock_list(self.A, self.list_id))
         for table in ("holding_stocks", "holding_access", "reviews"):
@@ -1048,9 +1157,7 @@ class TestStockListQueries(SocialTestCase):
         query.share_stock_list(self.B, shared, self.A)
         query.set_stock_list_public(self.B, public, True)
         query.set_stock_list_item(self.B, shared, "AAPL", 1)
-        self.conn.execute(
-            "INSERT INTO reviews (author, holding_id, content) VALUES (%s, %s, 'Good')", (self.A, shared)
-        )
+        insert_review(self.conn, self.A, shared, "Good")
         rows = query.get_friend_lists(self.A, self.B)
         self.assertEqual([(r["name"], r["visibility"], r["stock_count"], r["my_review"]) for r in rows],
                          [("Public one", "PUBLIC", 0, False), ("Shared one", "SHARED", 1, True)])
@@ -1073,8 +1180,9 @@ class TestStockListQueries(SocialTestCase):
         start, end = date(2017, 2, 7), date(2018, 2, 7)
         s = query.get_statistics(self.B, "stock_list", self.list_id, start, end)  # a viewer can see them
         self.assertEqual((s["name"], s["symbols"]), ("Tech", ["AAPL", "MSFT"]))
-        query.set_stock_list_item(self.A, self.list_id, "AAPL", 2)  # editing clears the cache
-        self.assertFalse(query.get_statistics(self.A, "stock_list", self.list_id, start, end)["cached"])
+        query.set_stock_list_item(self.A, self.list_id, "AAPL", 2)  # edits show at once
+        s = query.get_statistics(self.A, "stock_list", self.list_id, start, end)
+        self.assertEqual(s["stocks"][0]["shares"], 2)
         with self.assertRaisesRegex(ValueError, "do not have access"):
             query.get_statistics(self.C, "stock_list", self.list_id, start, end)
 
@@ -1093,14 +1201,19 @@ class TestStockListsPage(SocialTestCase):
         query.set_stock_list_public(self.C, self.public, True)
 
     def lists(self, user=None, **kwargs):
-        return query.get_stock_lists(user or self.A, **kwargs)
+        """get_stock_lists, keeping only lists the test users created (the database may hold
+        other users' public lists)."""
+        return self.own(query.get_stock_lists(user or self.A, **kwargs))
+
+    def own(self, rows):
+        return [r for r in rows if r["owner"] in (self.A, self.B, self.C)]
 
     def names(self, rows):
         return [r["name"] for r in rows]
 
     def test_new_user_sees_only_public_lists(self):
         self.conn.execute("INSERT INTO users (username, password) VALUES ('zz_test_new', 'x')")
-        self.assertEqual(self.names(query.get_stock_lists("zz_test_new")), ["Carol Public"])
+        self.assertEqual(self.names(self.lists("zz_test_new")), ["Carol Public"])
 
     def test_all_accessible_lists(self):
         rows = {r["name"]: r for r in self.lists()}
@@ -1146,8 +1259,7 @@ class TestStockListsPage(SocialTestCase):
 
     def test_review_count_follows_visibility(self):
         query.save_review(self.A, self.shared, "From Alice")
-        self.conn.execute("INSERT INTO reviews (author, holding_id, content) VALUES (%s, %s, 'From Bob')",
-                          (self.B, self.shared))
+        insert_review(self.conn, self.B, self.shared, "From Bob")
         counts = {r["name"]: r["review_count"] for r in self.lists()}
         self.assertEqual(counts["Bob Shares"], 1)  # A (a viewer) sees only their own
         owner_counts = {r["name"]: r["review_count"] for r in self.lists(self.B)}

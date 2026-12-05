@@ -1,4 +1,4 @@
-"""S1 — Login / Register screen."""
+"""Login / Register screen."""
 
 import re
 

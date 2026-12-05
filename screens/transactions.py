@@ -1,4 +1,4 @@
-"""S5 — Transactions: buy / sell stocks and view the portfolio's transaction history."""
+"""Transactions: buy / sell stocks and view the portfolio's transaction history."""
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical

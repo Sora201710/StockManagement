@@ -1,4 +1,4 @@
-"""S2 — Home screen: summary of the user's account and navigation to every section."""
+"""Home screen: summary of the user's account and navigation to every section."""
 
 from textual.app import ComposeResult
 from textual.binding import Binding

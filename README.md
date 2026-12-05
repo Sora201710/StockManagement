@@ -116,3 +116,38 @@ You can access the postgres console directly by running
 ```
 plsql
 ```
+
+## Testing
+
+There are test accounts
+
+- Sora
+- SoraFriend
+- SoraFriend2
+- SoraNotFriend
+
+## Statistics formulas
+
+**Coefficient of variation (COV)**
+
+$$
+\text{CV} = \frac{s}{\bar{x}}
+$$
+
+**Beta**, where $r$ is the stock's daily return and $m$ the market's daily return:
+
+$$
+\beta = \frac{\operatorname{Cov}(r, m)}{\operatorname{Var}(m)}
+$$
+
+**Covariance matrix**: each entry, where $a_t$ and $b_t$ are the daily returns of stocks A and B on the same day, and $\bar{a}$, $\bar{b}$ their averages:
+
+$$
+\operatorname{Cov}(A, B) = \frac{\sum (a_t - \bar{a})(b_t - \bar{b})}{n - 1}
+$$
+
+**Correlation matrix**: each entry, where $s_A$ and $s_B$ are the standard deviations of the two stocks' daily returns:
+
+$$
+\rho(A, B) = \frac{\operatorname{Cov}(A, B)}{s_A \, s_B}
+$$

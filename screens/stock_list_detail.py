@@ -1,4 +1,4 @@
-"""S10 — Stock list detail: the list's stocks; its creator can edit, share and change visibility."""
+"""Stock list detail: the list's stocks; its creator can edit, share and change visibility."""
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal
@@ -6,7 +6,8 @@ from textual.widgets import Button, Footer, Label, Static, Switch
 
 import query
 from components import (
-    AppScreen, ConfirmDialog, HoldingsTable, NameDialog, NavBar, ShareListDialog, StockListItemDialog,
+    AddListStockDialog, AppScreen, ConfirmDialog, HoldingsTable, NameDialog, NavBar, ShareListDialog,
+    StockListItemDialog,
     fmt_money, visibility_badge,
 )
 from screens.reviews import ReviewsScreen
@@ -145,12 +146,18 @@ class StockListDetailScreen(AppScreen):
                 self._view_stock()
 
     def _open_item_dialog(self, symbol) -> None:
+        """Add stock (symbol None): the searchable stock picker. Edit Shares: just the share count."""
+        existing = {i["symbol"]: i["shares"] for i in self.items}
+        if symbol is None:
+            stocks = self.safe(query.search_stocks, "")
+            if stocks is not None:
+                self.app.push_screen(AddListStockDialog(stocks, existing), self._save_item)
+            return
         symbols = self.safe(query.get_stock_symbols)
         if symbols is None:
             return
-        existing = {i["symbol"]: i["shares"] for i in self.items}
-        title = f"Edit shares of {symbol}" if symbol else "Add stock"
-        self.app.push_screen(StockListItemDialog(symbols, existing, symbol, title), self._save_item)
+        self.app.push_screen(
+            StockListItemDialog(symbols, existing, symbol, f"Edit shares of {symbol}"), self._save_item)
 
     def _save_item(self, item) -> None:
         if item is None:

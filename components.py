@@ -1,7 +1,7 @@
 """Reusable UI pieces shared by the screens: base screen, nav bar, tables and dialogs."""
 
 import re
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from rich.text import Text
@@ -115,8 +115,7 @@ class AppScreen(Screen):
         """Override: (re)load everything the screen shows from query.py."""
 
     def on_screen_resume(self) -> None:
-        # Runs when the screen is first shown and every time we come back to it,
-        # so data changed on a child screen or dialog is always up to date.
+        # Runs every time the screen is shown, so the data is always up to date.
         if self.app.user is None:  # passing through this screen while logging out
             return
         self.safe(self.load_data)
@@ -214,14 +213,9 @@ PICKER_CSS = """
 
 
 class IntervalPicker(Horizontal):
-    """Preset buttons 1W / 1M / 3M / 1Y / 5Y / All plus custom Start / End dates.
-
-    Posts IntervalPicker.Changed(start, end) when a preset is chosen or a custom range is applied.
-    Presets count back from `latest` (the newest date in the data); "All" starts at `earliest`.
-    """
+    """Start / End date inputs and an Apply button."""
 
     DEFAULT_CSS = PICKER_CSS.replace("{name}", "IntervalPicker")
-    PRESETS = {"1W": 7, "1M": 30, "3M": 91, "1Y": 365, "5Y": 1826, "All": None}
 
     class Changed(Message):
         def __init__(self, start, end):
@@ -229,48 +223,29 @@ class IntervalPicker(Horizontal):
             self.start = start
             self.end = end
 
-    def __init__(self, latest, earliest, default="1Y", **kwargs):
+    def __init__(self, latest, earliest, **kwargs):
         super().__init__(**kwargs)
         self.latest = latest
         self.earliest = earliest
-        self.default = default
 
     def compose(self) -> ComposeResult:
-        for label in self.PRESETS:
-            yield Button(label, name=label, classes="preset")
         yield Static("From", classes="picker-label")
         yield Input(placeholder="YYYY-MM-DD", id="interval-start")
         yield Static("to", classes="picker-label")
         yield Input(placeholder="YYYY-MM-DD", id="interval-end")
         yield Button("Apply", id="interval-apply", variant="primary")
-
-    def on_mount(self) -> None:
-        self.select_preset(self.default)
-
-    def select_preset(self, label) -> None:
-        days = self.PRESETS[label]
-        start = self.earliest if days is None else max(self.earliest, self.latest - timedelta(days=days))
-        for b in self.query(".preset").results(Button):
-            b.variant = "primary" if b.name == label else "default"
-        self._emit(start, self.latest)
-
-    def _emit(self, start, end) -> None:
-        self.query_one("#interval-start", Input).value = start.isoformat()
-        self.query_one("#interval-end", Input).value = end.isoformat()
-        self.post_message(self.Changed(start, end))
+        yield Static(f"[dim]Data from {self.earliest} to {self.latest}[/dim]", classes="picker-label")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
-        self._apply_custom()
+        self._apply()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()  # keep picker buttons away from the screen's own button handler
         if event.button.id == "interval-apply":
-            self._apply_custom()
-        else:
-            self.select_preset(event.button.name)
+            self._apply()
 
-    def _apply_custom(self) -> None:
+    def _apply(self) -> None:
         try:
             start = date.fromisoformat(self.query_one("#interval-start", Input).value.strip())
             end = date.fromisoformat(self.query_one("#interval-end", Input).value.strip())
@@ -280,68 +255,7 @@ class IntervalPicker(Horizontal):
         if start >= end:
             self.app.notify("Start date must be before end date", severity="error")
             return
-        for b in self.query(".preset").results(Button):
-            b.variant = "default"
-        self._emit(start, end)
-
-
-class HorizonPicker(Horizontal):
-    """How far ahead to predict: presets 1W / 1M / 3M / 6M / 1Y or a custom number of trading days.
-
-    Posts HorizonPicker.Changed(trading_days).
-    """
-
-    DEFAULT_CSS = PICKER_CSS.replace("{name}", "HorizonPicker")
-    PRESETS = {"1W": 5, "1M": 21, "3M": 63, "6M": 126, "1Y": 252}
-    MAX_DAYS = 1260
-
-    class Changed(Message):
-        def __init__(self, trading_days):
-            super().__init__()
-            self.trading_days = trading_days
-
-    def __init__(self, default="1M", **kwargs):
-        super().__init__(**kwargs)
-        self.default = default
-
-    def compose(self) -> ComposeResult:
-        yield Static("Predict", classes="picker-label")
-        for label in self.PRESETS:
-            yield Button(label, name=label, classes="preset")
-        yield Input(placeholder="trading days", type="integer", id="horizon-days")
-        yield Button("Apply", id="horizon-apply", variant="primary")
-
-    def on_mount(self) -> None:
-        self.select_preset(self.default)
-
-    def select_preset(self, label) -> None:
-        for b in self.query(".preset").results(Button):
-            b.variant = "primary" if b.name == label else "default"
-        self._emit(self.PRESETS[label])
-
-    def _emit(self, days) -> None:
-        self.query_one("#horizon-days", Input).value = str(days)
-        self.post_message(self.Changed(days))
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        event.stop()
-        self._apply_custom()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        event.stop()
-        if event.button.id == "horizon-apply":
-            self._apply_custom()
-        else:
-            self.select_preset(event.button.name)
-
-    def _apply_custom(self) -> None:
-        raw = self.query_one("#horizon-days", Input).value.strip()
-        if not raw.isdigit() or not 1 <= int(raw) <= self.MAX_DAYS:
-            self.app.notify(f"Enter between 1 and {self.MAX_DAYS} trading days", severity="error")
-            return
-        for b in self.query(".preset").results(Button):
-            b.variant = "default"
-        self._emit(int(raw))
+        self.post_message(self.Changed(start, end))
 
 
 # ---------------------------------------------------------------------------
@@ -450,12 +364,7 @@ EXTERNAL = "external"
 
 
 class CashDialog(Dialog):
-    """Deposit / withdraw / transfer cash.
-
-    mode: "deposit", "withdraw" or "transfer".
-    other_portfolios: list of (portfolio_id, name) the money can come from or go to.
-    Dismisses with {"amount": Decimal, "other": portfolio_id or EXTERNAL}, or None if cancelled.
-    """
+    """Deposit / withdraw / transfer cash."""
 
     def __init__(self, mode, other_portfolios, available_cash):
         super().__init__()
@@ -516,11 +425,7 @@ MAX_VOLUME = 2_147_483_647  # stocks.volume is an INTEGER
 
 
 class AddStockDataDialog(Dialog):
-    """M3: record one day of stock data (open, high, low, close, volume).
-
-    Dismisses with {"symbol", "day", "open", "high", "low", "close", "volume", "is_new"}, or None.
-    `is_new` is True when the symbol is not in `known_symbols` (the screen asks to confirm it).
-    """
+    """Record one day of stock data (open, high, low, close, volume)."""
 
     DEFAULT_CSS = """
     AddStockDataDialog > Vertical { width: 64; }
@@ -628,11 +533,10 @@ class AddStockDataDialog(Dialog):
 
 
 class BuyStockDialog(Dialog):
-    """Pick a stock from a searchable list and choose how many shares to buy.
+    """Pick a stock from a searchable list and choose how many shares to buy."""
 
-    stocks: rows like query.search_stocks() returns (symbol, latest_date, latest_close, prev_close).
-    The highlighted row is the selected stock. Dismisses with {"symbol", "shares", "price"}, or None.
-    """
+    ACTION = "Buy"
+    BUTTON_VARIANT = "success"
 
     DEFAULT_CSS = """
     BuyStockDialog > Vertical { width: 76; height: 90%; }
@@ -657,7 +561,7 @@ class BuyStockDialog(Dialog):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label(f"Buy stock    [dim]Cash available: {fmt_money(self.cash)}[/dim]", classes="dialog-title")
+            yield Label(self._title(), classes="dialog-title")
             yield Input(placeholder="Search symbol, e.g. AAP", id="buy-search")
             yield DataTable(id="buy-table", cursor_type="row", zebra_stripes=True)
             yield Static("Select a stock above", id="buy-selected")
@@ -669,10 +573,18 @@ class BuyStockDialog(Dialog):
                     yield Label("Price per share")
                     yield Input(placeholder="Last close", id="buy-price")
             yield Static("", id="buy-estimate")
+            yield from self._extra_fields()
             yield Static("", classes="dialog-error")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Cancel", id="cancel")
-                yield Button("Buy", id="ok", variant="success")
+                yield Button(self.ACTION, id="ok", variant=self.BUTTON_VARIANT)
+
+    def _title(self):
+        return f"{self.ACTION} stock    [dim]Cash available: {fmt_money(self.cash)}[/dim]"
+
+    def _extra_fields(self):
+        """Widgets a subclass adds below the estimate."""
+        return []
 
     def on_mount(self) -> None:
         self.query_one(DataTable).add_columns("Symbol", "Last Close", "Daily Change", "As Of")
@@ -717,7 +629,8 @@ class BuyStockDialog(Dialog):
             label.update("No matching stock")
         else:
             r = self.stocks[symbol]
-            label.update(f"Selected: {symbol} — last close {fmt_money(r['latest_close'])} on {r['latest_date']}")
+            label.update(f"Selected: {symbol} — last close {fmt_money(r['latest_close'])} on {r['latest_date']}"
+                         + self._selected_note(symbol))
             # Use the latest close as the price unless the user typed their own.
             if price_input.value.strip() in ("", self.auto_price):
                 self.auto_price = f"{r['latest_close']:.2f}"
@@ -737,10 +650,14 @@ class BuyStockDialog(Dialog):
         else:
             self._submit()
 
+    def _selected_note(self, symbol):
+        """Extra text after the selected stock's description."""
+        return ""
+
     def _values(self):
         """(symbol, shares, price) or raise ValueError with a user-facing message."""
         if self.selected is None:
-            raise ValueError("Select a stock to buy")
+            raise ValueError(f"Select a stock to {self.ACTION.lower()}")
         shares = self.query_one("#buy-shares", Input).value.strip()
         if not shares.isdigit() or int(shares) <= 0:
             raise ValueError("Shares must be a whole number greater than 0")
@@ -757,10 +674,19 @@ class BuyStockDialog(Dialog):
         except ValueError:
             estimate.update("")
             return
+        estimate.update(self._estimate(shares, price))
+
+    def _estimate(self, shares, price):
         total = shares * price
         left = self.cash - total
         colour = "red" if left < 0 else "green"
-        estimate.update(f"Estimated total: {fmt_money(total)}    Cash after: [{colour}]{fmt_money(left)}[/]")
+        return f"Estimated total: {fmt_money(total)}    Cash after: [{colour}]{fmt_money(left)}[/]"
+
+    def _check(self, symbol, shares, price):
+        """A user-facing error for this order, or None if it can go ahead."""
+        if shares * price > self.cash:
+            return f"Insufficient cash: need {fmt_money(shares * price)}, have {fmt_money(self.cash)}"
+        return None
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "ok":
@@ -775,10 +701,89 @@ class BuyStockDialog(Dialog):
         except ValueError as e:
             error.update(str(e))
             return
-        if shares * price > self.cash:
-            error.update(f"Insufficient cash: need {fmt_money(shares * price)}, have {fmt_money(self.cash)}")
+        problem = self._check(symbol, shares, price)
+        if problem:
+            error.update(problem)
             return
-        self.dismiss({"symbol": symbol, "shares": shares, "price": price})
+        self.dismiss(self._result(symbol, shares, price))
+
+    def _result(self, symbol, shares, price):
+        return {"symbol": symbol, "shares": shares, "price": price}
+
+
+class AddListStockDialog(BuyStockDialog):
+    """The Buy dialog for adding a stock to a stock list: same search and table, no price or cash."""
+
+    ACTION = "Add"
+    BUTTON_VARIANT = "primary"
+    MODES = [("Replace the share count", "replace"), ("Add to the share count", "add")]
+
+    def __init__(self, stocks, existing):
+        super().__init__(stocks, cash=0)
+        self.existing = existing
+
+    def _title(self):
+        return "Add stock to list"
+
+    def _extra_fields(self):
+        return [Select(self.MODES, value="replace", allow_blank=False, id="add-mode")]
+
+    def on_mount(self) -> None:
+        self.query_one("#buy-price", Input).parent.display = False  # lists have no price
+        super().on_mount()
+
+    def _select(self, symbol) -> None:
+        super()._select(symbol)
+        self.query_one("#add-mode", Select).display = symbol in self.existing
+
+    def _selected_note(self, symbol):
+        if symbol in self.existing:
+            return f"    Already in this list: {self.existing[symbol]:,} shares"
+        return ""
+
+    def _values(self):
+        if self.selected is None:
+            raise ValueError("Select a stock to add")
+        shares = self.query_one("#buy-shares", Input).value.strip()
+        if not shares.isdigit() or int(shares) <= 0:
+            raise ValueError("Shares must be a whole number greater than 0")
+        return self.selected, int(shares), None
+
+    def _estimate(self, shares, price):
+        return ""
+
+    def _check(self, symbol, shares, price):
+        return None
+
+    def _result(self, symbol, shares, price):
+        add = symbol in self.existing and self.query_one("#add-mode", Select).value == "add"
+        return {"symbol": symbol, "shares": shares, "add": add}
+
+
+class SellStockDialog(BuyStockDialog):
+    """The Buy dialog for selling: only the portfolio's own stocks, and at most the shares held."""
+
+    ACTION = "Sell"
+    BUTTON_VARIANT = "error"
+
+    def __init__(self, stocks, cash, held, initial_symbol=None):
+        super().__init__([r for r in stocks if r["symbol"] in held], cash, initial_symbol)
+        self.held = held
+
+    def _selected_note(self, symbol):
+        return f"    You hold {self.held[symbol]:,} shares"
+
+    def _estimate(self, shares, price):
+        total = shares * price
+        left = self.held[self.selected] - shares
+        colour = "red" if left < 0 else "green"
+        return (f"Estimated proceeds: {fmt_money(total)}    Cash after: {fmt_money(self.cash + total)}    "
+                f"Shares left: [{colour}]{left:,}[/]")
+
+    def _check(self, symbol, shares, price):
+        if shares > self.held[symbol]:
+            return f"You only hold {self.held[symbol]:,} shares of {symbol}"
+        return None
 
 
 class ConfirmDialog(Dialog):
@@ -803,12 +808,7 @@ class ConfirmDialog(Dialog):
 
 
 class StockListItemDialog(Dialog):
-    """M4: symbol and shares for a stock list item.
-
-    existing = {symbol: shares} already in the list. When the symbol is already there, the user
-    chooses whether to replace its share count or add to it. Dismisses with
-    {"symbol", "shares", "add"}, or None if cancelled.
-    """
+    """Symbol and shares for a stock list item."""
 
     MODES = [("Replace the share count", "replace"), ("Add to the share count", "add")]
 
@@ -872,18 +872,11 @@ class StockListItemDialog(Dialog):
 
 
 class ShareListDialog(Dialog):
-    """M5, in one of two modes.
-
-    pick_list: choose one of my lists to share with a friend (from S12).
-        lists = [(holding_id, name)]; dismisses with the holding_id.
-    pick_friends: choose which friends a list is shared with (from S10).
-        friends = [username], shared = already-shared usernames (pre-checked);
-        dismisses with the set of checked usernames.
-    Dismisses with None if cancelled.
-    """
+    """Share a list: pick one of my lists for a friend, or pick friends for a list."""
 
     DEFAULT_CSS = """
     ShareListDialog SelectionList { height: auto; max-height: 12; margin-bottom: 1; }
+    ShareListDialog #share-hint { height: auto; margin-bottom: 1; }
     """
 
     def __init__(self, title, lists=None, friends=None, shared=()):
@@ -899,6 +892,8 @@ class ShareListDialog(Dialog):
             if self.lists is not None:
                 yield Select([(name, hid) for hid, name in self.lists], prompt="Choose a list", id="list")
             else:
+                yield Static("[dim]Tick the friends to share with (click, or Space on the highlighted "
+                             "name). Untick to stop sharing.[/dim]", id="share-hint")
                 yield SelectionList(*[(f, f, f in self.shared) for f in self.friends], id="friends")
             yield Static("", classes="dialog-error")
             with Horizontal(classes="dialog-buttons"):
@@ -915,11 +910,17 @@ class ShareListDialog(Dialog):
             else:
                 self.dismiss(value)
         else:
-            self.dismiss(set(self.query_one("#friends", SelectionList).selected))
+            selected = set(self.query_one("#friends", SelectionList).selected)
+            if selected == self.shared:
+                # Highlighting a name doesn't tick it, so say so instead of closing with no change.
+                self.query_one(".dialog-error", Static).update(
+                    "Nothing changed: tick a friend to share with them, or untick to stop sharing")
+            else:
+                self.dismiss(selected)
 
 
 class ReviewEditor(Dialog):
-    """M6: write or edit a review, with a live character counter. Dismisses with the text or None."""
+    """Write or edit a review, with a live character counter. Dismisses with the text or None."""
 
     DEFAULT_CSS = """
     ReviewEditor > Vertical { width: 80; }

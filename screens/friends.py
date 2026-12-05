@@ -1,4 +1,4 @@
-"""S12 — Friends: friends, incoming and outgoing requests, and sending new requests."""
+"""Friends: friends, incoming and outgoing requests, and sending new requests."""
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal

@@ -1,4 +1,4 @@
-"""S3 — Portfolios screen: all of the user's portfolios with cash and market value."""
+"""Portfolios screen: all of the user's portfolios with cash and market value."""
 
 from decimal import Decimal
 
